@@ -2077,4 +2077,32 @@ std::vector<std::string> orderHostCandidates(const std::string& advertised) {
     return first;
 }
 
+namespace {
+void appendOnce(std::vector<std::string>& out, const std::vector<std::string>& more, size_t most) {
+    for (const std::string& a : more) {
+        if (out.size() >= most) return;
+        if (std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
+    }
+}
+}  // namespace
+
+std::vector<std::string> joinCandidates(const std::string& invited, const std::string& advertised) {
+    std::vector<std::string> out;
+    appendOnce(out, orderHostCandidates(invited), kMaxHostCandidates);
+    appendOnce(out, orderHostCandidates(advertised), kMaxHostCandidates);
+    return out;
+}
+
+// The LAN address last: a joiner elsewhere dials the public ones first, and one on the host's own network still
+// gets to it when its router does not loop the public address back.
+std::string shareAddresses(const std::string& advertised, const std::string& lan) {
+    std::vector<std::string> out;
+    const std::vector<std::string> local = orderHostCandidates(lan.substr(0, lan.find(' ')));
+    appendOnce(out, orderHostCandidates(advertised), kMaxHostCandidates - local.size());
+    appendOnce(out, local, kMaxHostCandidates);
+    std::string text;
+    for (const std::string& a : out) text += (text.empty() ? "" : " ") + a;
+    return text;
+}
+
 }  // namespace dn

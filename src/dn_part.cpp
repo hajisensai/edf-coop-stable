@@ -78,6 +78,10 @@ bool startDirect(dn::Config& c, const std::wstring& upnpRecord) {
     }
     if (c.direct.mode != dn::Mode::Host) return false;
     uint16_t port = g_net->boundPort();
+    if (pi && !pi->ipv4.empty()) {
+        dn::setLanAddress(pi->ipv4 + ":" + std::to_string(port));
+        dn::logf("DIRECT room invites also name your LAN address %s:%u", pi->ipv4.c_str(), port);
+    }
     if (!c.publicAddress.empty()) {
         g_advertised->set(c.publicAddress, {});
         dn::logf("DIRECT players who join your room connect to %s (PublicAddress; UPnP skipped)",

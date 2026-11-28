@@ -14,6 +14,9 @@ bool installEosHooks(HMODULE game, HMODULE eos, const Config& config, DirectNet*
 
 // The address this host tells joining players to connect to (published in the lobby). Thread-safe.
 void setAdvertisedAddress(const std::string& address);
+// A direct-link host's LAN IPv4 and listen port ("192.168.1.5:27015"), which invites to its room name besides the
+// advertised list (EDF6Coop_DirectShareAddresses) and the lobby never carries. Thread-safe.
+void setLanAddress(const std::string& address);
 
 // Coming back into the room we were last in while Epic's lobby cannot list it (fake_lobby.h): the room
 // list gets an entry for it, and joining that goes over the direct link to its host. Installed in front of

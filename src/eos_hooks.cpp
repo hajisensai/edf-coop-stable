@@ -382,6 +382,14 @@ struct State {
     FakeLobbies fakes;
     std::mutex searchMutex;
     std::unordered_map<EOS_HLobbySearch, SearchState> searches;
+    // Room invites (All Forces' room_share.cpp). Under inviteMutex. `invited`: the host addresses an invite named
+    // (EDF6Coop_DirectJoinAddresses), dialled first in the next room we enter as a member (`invitedRoom`, bound on
+    // entering it) and forgotten when we leave that room, or unused after kInviteMs. `shared`: what an invite to the
+    // room we are in names (EDF6Coop_DirectShareAddresses), refreshed on the EOS tick (shareTick). `lan`: when we
+    // host a direct link, our LAN IPv4 and listen port (setLanAddress), which the lobby never carries.
+    std::mutex inviteMutex;
+    std::string invited, invitedRoom, shared, lan;
+    uint64_t invitedMs = 0;
 };
 
 // Heap-allocated and never destroyed: EDF.dll may still call EOS through our hooks while the
@@ -1273,6 +1281,15 @@ void leftLobby(const char* why) {
         std::lock_guard<std::mutex> lock(g.markedMutex);
         g.loggedHostAddress.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(g.inviteMutex);
+        if (!g.invitedRoom.empty()) {
+            logf("DIRECT forgetting the invite's host addresses: we left room %s", g.invitedRoom.c_str());
+            g.invited.clear();
+            g.invitedRoom.clear();
+        }
+        g.shared.clear();
+    }
     std::lock_guard<std::mutex> lock(g.autoJoin.mu);
     stopAutoJoinLocked(why);
 }
@@ -1484,7 +1501,27 @@ void startAutoJoinAttemptLocked(uint64_t now) {
     logf("DIRECT auto-connecting to the room host %s at %s", shortId(a.hostPuid).c_str(), o.hostAddress.c_str());
 }
 
-// AutoJoin: once in someone else's room, connect directly to its host if it advertises an address.
+// The host addresses a room invite named, for room `roomId` we are in as a member: bound to the first room entered
+// after the invite (and forgotten with it, leftLobby), "" for any other room or once kInviteMs passed unused.
+constexpr uint64_t kInviteMs = 3 * 60 * 1000;  // long enough for the game's own way into the room it names
+std::string invitedFor(const std::string& roomId, uint64_t now) {
+    std::lock_guard<std::mutex> lock(g.inviteMutex);
+    if (g.invited.empty() || roomId.empty()) return {};
+    if (g.invitedRoom.empty()) {
+        if (now - g.invitedMs > kInviteMs) {
+            logf("DIRECT forgetting the invite's host addresses %s: no room entered within %llu s", g.invited.c_str(),
+                 static_cast<unsigned long long>(kInviteMs / 1000));
+            g.invited.clear();
+            return {};
+        }
+        g.invitedRoom = roomId;
+        logf("DIRECT room %s: the invite's host addresses %s are dialled first", roomId.c_str(), g.invited.c_str());
+    }
+    return g.invitedRoom == roomId ? g.invited : std::string();
+}
+
+// AutoJoin: once in someone else's room, connect directly to its host if it advertises an address (or the invite we
+// came in by named one).
 constexpr uint64_t kAutoCheckMs = 2000;
 constexpr uint64_t kAutoAttemptMs = 10000;  // per candidate address before trying the next one
 constexpr uint64_t kAutoRetryMs = 60000;    // all candidates failed: try them again after this
@@ -1502,7 +1539,13 @@ void autoJoinTick(uint64_t now) {
     std::string advertised = g.marker.ownerAddress(&owner);
     // Our own address (we were promoted to room owner) is nothing to connect to.
     if (!owner || idString(owner) == idString(g.lobbyUser.load())) return;
-    if (advertised.empty()) {
+    std::string roomId;
+    {
+        std::lock_guard<std::mutex> roomLock(g.roomMutex);
+        roomId = g.roomId;
+    }
+    const std::string invited = invitedFor(roomId, now);
+    if (advertised.empty() && invited.empty()) {
         // Normal for a vanilla host or one without Mode=host. Logged once per room so a host that
         // does advertise but whose attributes never reach us shows up in the log.
         if (!a.noAddressSinceMs) a.noAddressSinceMs = now;
@@ -1514,15 +1557,23 @@ void autoJoinTick(uint64_t now) {
         return;
     }
     a.noAddressSinceMs = 0;
-    if (advertised != a.advertised) {  // new room, or the host's address list changed
-        a.advertised = advertised;
-        a.candidates = orderHostCandidates(advertised);
-        if (g.testLoopbackHosts && a.candidates.empty())
-            a.candidates.push_back(advertised.substr(0, advertised.find(' ')));  // tests: a loopback host
+    // What the candidates are made of: the invite's addresses, then the advertised ones.
+    const std::string sources = invited.empty() ? advertised : invited + " | " + advertised;
+    if (sources != a.advertised) {  // new room, or the host's address list changed
+        a.advertised = sources;
+        a.candidates = joinCandidates(invited, advertised);
+        if (g.testLoopbackHosts && a.candidates.empty()) {  // tests: a loopback host
+            const std::string& first = invited.empty() ? advertised : invited;
+            a.candidates.push_back(first.substr(0, first.find(' ')));
+        }
         a.next = 0;
         a.retryAtMs = 0;
         a.hostPuid = idString(owner);
-        logf("DIRECT room host %s advertises %s", shortId(a.hostPuid).c_str(), advertised.c_str());
+        if (invited.empty())
+            logf("DIRECT room host %s advertises %s", shortId(a.hostPuid).c_str(), advertised.c_str());
+        else
+            logf("DIRECT room host %s: the invite names %s, it advertises %s", shortId(a.hostPuid).c_str(),
+                 invited.c_str(), advertised.empty() ? "nothing" : advertised.c_str());
         if (!a.candidates.empty()) startAutoJoinAttemptLocked(now);
         return;
     }
@@ -2383,6 +2434,27 @@ void forgetLastRoomIf(const std::string& roomId, const char* why) {
     g.lastRoom = {};
 }
 
+// What an invite to the room we are in names (EDF6Coop_DirectShareAddresses): read here, on the EOS tick, since the
+// lobby is EOS's to read; the export only copies it.
+void shareTick(uint64_t now) {
+    static uint64_t lastMs = 0;
+    if (now - lastMs < kRememberMs || !g.markerReady) return;
+    lastMs = now;
+    std::string advertised, lan;
+    if (g.marker.inLobby()) {
+        if (g.marker.isOwner()) {
+            advertised = g.marker.ownAddress();
+            std::lock_guard<std::mutex> lock(g.inviteMutex);
+            lan = g.lan;
+        } else {
+            advertised = g.marker.ownerAddress(nullptr);
+        }
+    }
+    const std::string shared = shareAddresses(advertised, lan);
+    std::lock_guard<std::mutex> lock(g.inviteMutex);
+    g.shared = shared;
+}
+
 // A member of someone's room keeps what coming back into it takes (LastRoom).
 void rememberRoomTick(uint64_t now) {
     static uint64_t lastMs = 0;
@@ -2740,6 +2812,7 @@ void hookPlatformTick(EOS_HPlatform platform) {
     runDeferred();
     roomTick(GetTickCount64());
     rememberRoomTick(GetTickCount64());
+    shareTick(GetTickCount64());
     virtualRoomTick(GetTickCount64());
     extensionRoomTick();
     if (g.hold && g.hold->heldCount()) {
@@ -3550,6 +3623,11 @@ bool directMemberReadsSplitSync(const void* remote) {
 
 void setAdvertisedAddress(const std::string& address) { g.marker.setAddress(address); }
 
+void setLanAddress(const std::string& address) {
+    std::lock_guard<std::mutex> lock(g.inviteMutex);
+    g.lan = address;
+}
+
 bool installEosHooks(HMODULE game, HMODULE eos, const Config& config, DirectNet* net) {
     g.config = config;
     g.net.store(nullptr);  // enabled below only when every transport hook is in place
@@ -3898,6 +3976,42 @@ bool sendBulk(const std::string& remote, uint16_t tag, const uint8_t* data, size
 // is up - what keeps Epic's LEFT of a member from the game (holdLobbyStatus) - 0 otherwise.
 extern "C" __declspec(dllexport) int EDF6Coop_DirectLinkUp(const char* member) {
     return member && !g_shutdown && reachableDirectly(member) ? 1 : 0;
+}
+// All Forces' room invite (its room_share.cpp), on the game thread. What an invite to the room we are in tells
+// joiners to dial: the lobby's advertised list (ours when we host, the host's when we are a member) and, when we
+// host, our LAN address; space-separated, NUL-terminated in `out` (`size` bytes). Its length; 0 when there is
+// none (not in a room, or its host runs no direct link) or it does not fit.
+extern "C" __declspec(dllexport) uint32_t EDF6Coop_DirectShareAddresses(char* out, uint32_t size) {
+    if (!out || !size) return 0;
+    out[0] = 0;
+    if (g_shutdown) return 0;
+    std::lock_guard<std::mutex> lock(g.inviteMutex);
+    if (g.shared.empty() || g.shared.size() >= size) return 0;
+    memcpy(out, g.shared.c_str(), g.shared.size() + 1);
+    return static_cast<uint32_t>(g.shared.size());
+}
+// All Forces' room invite, on the game thread, before it hands the invite's room to the game: the host addresses
+// the invite named (space-separated "v4:port", "[v6]:port" or "name:port"), dialled first when the game is in the
+// next room it enters (AutoJoin; who answers is checked against the identity the room's owner published there, as
+// for any advertised address). Replaces an earlier invite's. 1 kept; 0 not: none of them can be dialled, or there
+// is no AutoJoin (AutoJoin=0, Mode=join, no direct link) - logged.
+extern "C" __declspec(dllexport) uint32_t EDF6Coop_DirectJoinAddresses(const char* addresses) {
+    if (g_shutdown || !addresses) return 0;
+    const std::vector<std::string> usable = joinCandidates(addresses, "");
+    if (!g.autoJoinOn || usable.empty()) {
+        logf("DIRECT not keeping the invite's host addresses '%s': %s", addresses,
+             usable.empty() ? "none of them can be dialled"
+                            : "no auto-connect (AutoJoin=0, Mode=join or no direct link)");
+        return 0;
+    }
+    std::string kept;
+    for (const std::string& a : usable) kept += (kept.empty() ? "" : " ") + a;
+    std::lock_guard<std::mutex> lock(g.inviteMutex);
+    g.invited = kept;
+    g.invitedRoom.clear();
+    g.invitedMs = GetTickCount64();
+    logf("DIRECT the invite's host addresses %s are dialled first in the room entered next", kept.c_str());
+    return 1;
 }
 extern "C" __declspec(dllexport) int EDF6Coop_AllForcesVirtualRoom(void* details) {
     FakeDetails d;

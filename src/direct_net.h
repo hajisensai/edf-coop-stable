@@ -541,4 +541,17 @@ std::string addrToString(const sockaddr_storage& addr, int len);
 constexpr size_t kMaxHostCandidates = 4;
 std::vector<std::string> orderHostCandidates(const std::string& advertised);
 
+// The addresses to dial for a room's host (AutoJoin): `invited` first - the ones the player was handed with the
+// room's invite (EDF6Coop_DirectJoinAddresses: a host's LAN address, which the lobby never carries) - then the
+// host's advertised list; each once, every one through orderHostCandidates, at most kMaxHostCandidates. Who answers
+// is still checked against the identity the room owner published in the room: an invite naming a wrong address only
+// costs an attempt.
+std::vector<std::string> joinCandidates(const std::string& invited, const std::string& advertised);
+
+// What an invite to our room tells joiners to dial (EDF6Coop_DirectShareAddresses): the advertised list (the
+// lobby's EDF6DN_ADDR: ours when we host, the host's when we are a member) and, when we host, our LAN address
+// `lan` ("192.168.1.5:27015", "" none) after it; each once, space-separated, at most kMaxHostCandidates. "" when
+// neither names a dialable address.
+std::string shareAddresses(const std::string& advertised, const std::string& lan);
+
 }  // namespace dn

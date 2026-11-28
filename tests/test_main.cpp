@@ -2592,6 +2592,25 @@ void testHostCandidates() {
     CHECK(dn::orderHostCandidates("").empty());
 }
 
+void testInviteCandidates() {
+    printf("room invite: the addresses it names are dialled first, the LAN one shared last, each once\n");
+    using V = std::vector<std::string>;
+    CHECK(dn::joinCandidates("192.168.1.5:27015 1.2.3.4:27015", "1.2.3.4:27015 [2408::5]:27015") ==
+          V({"192.168.1.5:27015", "1.2.3.4:27015", "[2408::5]:27015"}));
+    CHECK(dn::joinCandidates("", "1.2.3.4:27015") == V({"1.2.3.4:27015"}));
+    CHECK(dn::joinCandidates("10.0.0.2:27015", "") == V({"10.0.0.2:27015"}));  // a host that advertises nothing
+    CHECK(dn::joinCandidates("127.0.0.1:27015 [::1]:1 bad_name:1", "").empty());  // an invite aims at nothing local
+    CHECK(dn::joinCandidates("1.1.1.1:1 1.1.1.2:1 1.1.1.3:1", "1.1.1.4:1 1.1.1.5:1").size() == dn::kMaxHostCandidates);
+    CHECK(dn::shareAddresses("1.2.3.4:27015 [2408::5]:27015", "192.168.1.5:27015") ==
+          "1.2.3.4:27015 [2408::5]:27015 192.168.1.5:27015");
+    CHECK(dn::shareAddresses("", "192.168.1.5:27015") == "192.168.1.5:27015");
+    CHECK(dn::shareAddresses("1.2.3.4:27015", "") == "1.2.3.4:27015");
+    CHECK(dn::shareAddresses("192.168.1.5:27015", "192.168.1.5:27015") == "192.168.1.5:27015");
+    CHECK(dn::shareAddresses("1.1.1.1:1 1.1.1.2:1 1.1.1.3:1 1.1.1.4:1", "192.168.1.5:1") ==
+          "1.1.1.1:1 1.1.1.2:1 1.1.1.3:1 192.168.1.5:1");  // the LAN address keeps its place
+    CHECK(dn::shareAddresses("", "127.0.0.1:27015").empty());
+}
+
 void testHostCandidateFilter() {
     printf("auto-connect: a room host cannot aim joiners at loopback, broadcast, multicast or link-local\n");
     using V = std::vector<std::string>;
@@ -3657,6 +3676,7 @@ int wmain(int argc, wchar_t** argv) {
     testReliableUnderLoss();
     testConfig();
     testHostCandidates();
+    testInviteCandidates();
     testHostCandidateFilter();
     testNetif();
     testIat(edf);

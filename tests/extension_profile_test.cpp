@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
     dn::ext::ExtNet net;
     net.setCarrier(dn::ext::Via::Eos, std::make_shared<Nowhere>());
     net.setLocalUser("self");
+    net.start();
     dn::RoomView view; view.reset("self", {"self", "peer"});
     std::map<std::string, Profile> seen;
     auto publish = [&] {

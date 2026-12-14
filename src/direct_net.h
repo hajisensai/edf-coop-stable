@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,7 +43,6 @@
 #include "congestion.h"
 #include "reliable.h"
 #include "wire.h"
-#include "extension_api.h"
 
 namespace dn {
 
@@ -124,6 +124,7 @@ struct SendReport {
 struct WireTraffic {
     uint64_t out = 0;
     uint64_t in = 0;
+    uint64_t packetsOut = 0;  // datagrams handed to the socket (each also costs a UDP/IP header)
     uint64_t relayed = 0;  // host: game data forwarded from one client to another
     // Game data bytes we sent, by path: over a link to the member itself (a joiner's to the host included),
     // and through the host for another member.
@@ -139,9 +140,6 @@ struct Delivered {
     uint8_t channel = 0;
     std::vector<uint8_t> data;
     uint8_t cls = 0;  // TrafficClass it was sent as: a classified datagram may come over two paths (a copy)
-    // Extension inbox only: a state message (extension ABI v2 sendState) and its key.
-    bool state = false;
-    uint32_t key = 0;
 };
 
 class DirectNet {
@@ -221,34 +219,17 @@ public:
     // Pops the next packet for the local player; `channel` filters like EOS RequestedChannel.
     bool pop(const uint8_t* channel, uint32_t maxSize, Delivered& out);
 
-    // Dedicated extension inbox: never visible through the game's pop(), including
-    // wildcard channel reads. Room facts are refreshed on the EOS tick only.
-    static constexpr const char* kExtensionSocket = "EDF6CoopExt1";
-    static constexpr uint8_t kExtensionChannel = 0xAF;
-    // A state message's payload on the wire: u32 key, u64 sender sequence, then the extension's bytes.
-    static constexpr size_t kExtensionStateHeader = 12;
-    // Data in the extension namespace that carries a sequence number belongs to the link's extension ordered
-    // domain (Link::xtx / xrx), never to the game's: both ends decide it from the same fields.
-    static bool extensionOrdered(const DataMsg& msg) {
-        return msg.seq != 0 && msg.socketName == kExtensionSocket && msg.channel == kExtensionChannel;
-    }
-    void setExtensionRoom(std::string room, std::string host, std::vector<std::string> members, uint64_t worldEpoch = 1);
-    void clearExtensionRoom();
-    bool extensionParticipant(const std::string& peer);
-    void extensionSnapshot(EDF6CoopSnapshot& out);
-    bool extensionPeer(uint64_t generation, uint32_t index, EDF6CoopPeer& out);
-    bool extensionSend(uint64_t generation, const std::string& peer, const uint8_t* data, uint32_t bytes);
-    uint32_t extensionTrySend(uint64_t generation, const std::string& peer, const uint8_t* data, uint32_t bytes,
-                              uint32_t pendingBytesLimit, uint32_t pendingPacketsLimit);
-    // Latest-only state (extension ABI v2 sendState): unsequenced on the link, never retransmitted.
-    bool extensionSendState(uint64_t generation, const std::string& peer, uint32_t key, const uint8_t* data,
-                            uint32_t bytes);
-    // `peerIndex`: the sender's index in this generation's peer list.
-    bool extensionPoll(uint64_t generation, uint32_t capacity, Delivered& out, uint32_t* peerIndex = nullptr);
-    // One lock and one refresh for a frame's worth of queued messages (EDF6CoopPollExtensionBatch).
-    // False: unavailable or another generation. Otherwise `count` messages, possibly zero.
-    bool extensionPollBatch(uint64_t generation, EDF6CoopExtensionMessage* messages, uint32_t maxMessages,
-                            uint8_t* buffer, uint32_t bufferBytes, uint32_t& count);
+    // The extension sessions' direct carrier (ext_net.h): one of their packets over our authenticated link to
+    // `peer` (a joiner's: its host only; a host's: that client), unnumbered - the sessions repair and order
+    // themselves, over this link or EOS. False when no such link is up.
+    bool sendExt(const std::string& peer, const uint8_t* data, size_t size);
+    // Whether sendExt to `peer` would leave now over a link heard from within `freshMs`.
+    bool extRoute(const std::string& peer, uint64_t freshMs);
+    // Where Ext packets that arrive go (sender: the link's authenticated EOS id). Called on this instance's thread
+    // with its lock held: the sink must not call back into this instance (ExtNet never does: it sends from its
+    // own worker without its lock).
+    using ExtSink = std::function<void(const std::string& src, const uint8_t* data, size_t size)>;
+    void setExtSink(ExtSink sink);
 
     // True when a game packet from `remote` arrived over the direct link within `windowMs`.
     bool heardFromRecently(const std::string& remote, uint64_t windowMs);
@@ -285,12 +266,11 @@ public:
     void setTestBlackhole(bool on) { testBlackhole_ = on; }
 
 private:
-    friend struct ExtensionTransportTestAccess;
     struct Link {
         sockaddr_storage addr{};
         int addrLen = 0;
         std::string puid;
-        std::string identityCommitment; // authenticated handshake identity, for extension revalidation
+        std::string identityCommitment; // authenticated handshake identity
         uint32_t peerNonce = 0;
         uint64_t session = 0;  // host: the client's HelloMsg::session
         uint32_t epoch = 0;  // linkEpoch(client nonce, host nonce)
@@ -305,12 +285,6 @@ private:
         uint32_t rttMs = 0;
         ReliableSender tx;
         ReliableReceiver rx;
-        // The extension ordered domain (protocol 8): its own sequence space, acknowledgements (ExtAck) and
-        // in-order delivery, so extension messages never wait behind a lost game packet and game packets never
-        // wait behind them. Nothing in it expires: an unacknowledged one stalls the link as a reliable game
-        // packet does.
-        ReliableSender xtx;
-        ReliableReceiver xrx;
         LinkMac txMac, rxMac;  // our direction's key, the peer's
         uint64_t txCounter = 0;
         ReplayWindow replay;
@@ -350,15 +324,10 @@ private:
     using Pages = ListPages;
 
     // A link that carries game packets now: up, and not being closed for an unacknowledged backlog.
-    static bool usable(const Link& link) { return link.up && !link.tx.overloaded() && !link.xtx.overloaded(); }
+    static bool usable(const Link& link) { return link.up && !link.tx.overloaded(); }
     // Usable, heard lately, losing few pings and not congested (see the file comment).
     bool healthy(const Link& link, uint64_t now) const;
     bool congested(const Link& link) const;
-    bool sendExtensionDataLocked(Link& link, DataMsg msg, uint64_t now);
-    uint32_t admitExtensionDataLocked(Link& link, DataMsg msg, uint64_t now, uint32_t bytesLimit,
-                                     uint32_t packetsLimit, bool failClosed);
-    uint32_t extensionSendWithLimits(uint64_t generation, const std::string& peer, const uint8_t* data,
-                                    uint32_t bytes, uint32_t bytesLimit, uint32_t packetsLimit, bool failClosed);
     uint64_t pingIntervalFor(const Link& link, uint64_t now) const;
     // join: our own link to joiner `remote` (either direction of the handshake), when it is up.
     Link* peerLink(const std::string& remote);
@@ -435,8 +404,7 @@ private:
     uint16_t boundPort_ = 0;
     std::atomic<bool> running_{false};
     std::atomic<bool> testBlackhole_{false};
-    std::atomic<bool> testDropAcks_{false}; // tests: data/application replies still travel
-    std::atomic<uint64_t> wireOut_{0}, wireIn_{0}, relayed_{0}, rejected_{0}, sendFailures_{0};
+    std::atomic<uint64_t> wireOut_{0}, wirePacketsOut_{0}, wireIn_{0}, relayed_{0}, rejected_{0}, sendFailures_{0};
     std::atomic<uint64_t> directOut_{0}, viaRelayOut_{0}, stateShed_{0}, relayShed_{0};
     std::shared_ptr<RetransmitBudget> retransmitBudget_;
     double testUplinkTokens_ = 0;  // bytes, see DirectOptions::testUplinkBytesPerSecond
@@ -448,29 +416,7 @@ private:
     uint32_t localNonce_ = 0;
     std::shared_ptr<const Identity> identity_;
     std::deque<Delivered> inbox_;
-    std::deque<Delivered> extensionInbox_;
-    size_t extensionReliableQueued_ = 0;  // reliable messages in extensionInbox_ (what kInboxMessages bounds)
-    // An unread state message per (sender, key), in extensionInbox_ (deque elements keep their address while
-    // others are pushed at the back or popped at the front), and the newest sequence taken per (sender, key).
-    std::map<std::pair<std::string, uint32_t>, Delivered*> extensionStateQueued_;
-    std::map<std::pair<std::string, uint32_t>, uint64_t> extensionStateSeen_;
-    uint64_t extensionStateSeq_ = 0;  // the last sequence our state messages carried (see extensionSendState)
-    void popExtensionFrontLocked();
-    std::string extensionRoom_, extensionHost_;
-    std::vector<std::string> extensionMembers_, extensionPeers_;
-    std::vector<uint64_t> extensionLinks_;
-    uint64_t extensionGeneration_ = 0, extensionUpdatedMs_ = 0;
-    uint64_t extensionWorldEpoch_ = 0;
-    // A backlog/inbox overflow: the generation is renewed at once; readiness returns only after the
-    // participant links drain to half the ceiling (extensionDrainedLocked). Never latched for the room.
-    bool extensionReady_ = false, extensionFault_ = false;
-    uint64_t extensionFaults_ = 0;
-    uint64_t extensionFaultLogMs_ = 0, extensionFaultsUnlogged_ = 0; // one fault line per 10 s at most
-    void faultExtensionLocked(const char* why);
-    bool extensionDrainedLocked() const;
-    void resetExtensionLocked();
-    bool refreshExtensionLocked();
-    bool extensionPacket(const DataMsg& msg);
+    ExtSink extSink_;
     std::map<std::string, uint64_t> lastDataMs_;  // per source: last game packet received
 
     // Host mode.

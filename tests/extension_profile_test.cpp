@@ -1,4 +1,4 @@
-#include "../src/direct_net.h"
+#include "../src/ext_net.h"
 #include "../src/lobby_marker.h"
 #include "../src/extension_bridge.h"
 #include "../src/extension_room.h"
@@ -14,6 +14,24 @@ int failures = 0, checks = 0;
 template<typename T> T function(HMODULE module, const char* name) {
     return reinterpret_cast<T>(GetProcAddress(module, name));
 }
+using Profile = dn::LobbyMarker::ExtensionProfile;
+// Whether our own profile is ready (the marker read the lobby), and `peer`'s profile as the marker sees it.
+bool ready(dn::LobbyMarker& marker) {
+    std::map<std::string, Profile> out;
+    return marker.extensionProfiles(out);
+}
+Profile profile(dn::LobbyMarker& marker, const char* peer) {
+    std::map<std::string, Profile> out;
+    if (!marker.extensionProfiles(out)) return Profile::Unknown;
+    const auto it = out.find(peer);
+    return it == out.end() ? Profile::Unknown : it->second;
+}
+// A carrier that loses everything: the publisher test needs the room's facts, not traffic.
+class Nowhere final : public dn::ext::Carrier {
+public:
+    bool usable(const std::string&) override { return false; }
+    bool send(const std::string&, const uint8_t*, size_t) override { return false; }
+};
 }
 int main(int argc, char** argv) {
     testguard::LoopbackGuard loopbackGuard;  // every UDP socket of this test on loopback (loopback_guard.h)
@@ -43,16 +61,16 @@ int main(int argc, char** argv) {
     // break vanilla Coop's identity/host-address publication.
     CHECK(published("EDF6DN_EXT") == "disabled");
     CHECK(published("EDF6DN_ID") == "0123456789abcdef0123456789abcdef");
-    CHECK(!marker.extensionCompatible());
+    CHECK(!ready(marker));
     uint64_t worldEpoch = 0;
     std::vector<std::string> participants;
     CHECK(!dn::readMissionParticipants(worldEpoch, participants));
     HMODULE af = LoadLibraryA(argv[2]);
     if (!af) return 2;
-    const auto ready = function<void(*)(bool)>(af, "FakeAF_SetReady");
+    const auto afReady = function<void(*)(bool)>(af, "FakeAF_SetReady");
     const auto version = function<void(*)(unsigned)>(af, "FakeAF_SetVersion");
     const auto mission = function<void(*)(unsigned)>(af, "FakeAF_SetMission");
-    if (!ready || !version || !mission) return 2;
+    if (!afReady || !version || !mission) return 2;
     CHECK(!dn::readMissionParticipants(worldEpoch, participants)); // patched native gate mandatory
     dn::setExtensionMissionGateReady(true);
     CHECK(dn::readMissionParticipants(worldEpoch, participants) && worldEpoch == 7 &&
@@ -63,116 +81,85 @@ int main(int argc, char** argv) {
     }
     mission(0);
     marker.memberJoined(); marker.tick(); tick(nullptr);
-    CHECK(published("EDF6DN_EXT") == "af-support/2");
-    CHECK(marker.extensionCompatible());
-    version(3); CHECK(!marker.extensionCompatible()); version(2);
+    CHECK(published("EDF6DN_EXT") == "af-support/3");
+    // The owner running All Forces says what its room requires.
+    CHECK(published("EDF6DN_EXT_REQUIRED") == dn::LobbyMarker::kExtensionRequired);
+    CHECK(ready(marker));
+    version(2); CHECK(!ready(marker)); version(EDF6AF_SUPPORT_PROTOCOL_VERSION);
     add("peer");
     setText("peer", "EDF6DN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    CHECK(!marker.extensionCompatible()); // older Coop/absent extension
-    CHECK(marker.extensionCompatible({"self"})); // lobby-only peer is not part of this mission
-    CHECK(!marker.extensionCompatible({"self", "absent"}));
-    setText("peer", "EDF6DN_EXT", "af-support/3");
-    CHECK(!marker.extensionCompatible());
+    CHECK(profile(marker, "peer") == Profile::Unknown); // nothing published yet (no Coop of this version)
+    setText("peer", "EDF6DN_EXT", "af-support/2");
+    CHECK(profile(marker, "peer") == Profile::Incompatible); // the previous ABI
     setText("peer", "EDF6DN_EXT", "af-support/1");
-    CHECK(!marker.extensionCompatible());
-    setText("peer", "EDF6DN_EXT", "af-support/2");
-    CHECK(marker.extensionCompatible());
+    CHECK(profile(marker, "peer") == Profile::Incompatible);
+    setText("peer", "EDF6DN_EXT", "af-support/3");
+    CHECK(profile(marker, "peer") == Profile::Compatible);
     clear("peer");
-    CHECK(marker.extensionCompatible()); // the same observed identity survives an incomplete EOS snapshot
-    setText("peer", "EDF6DN_EXT", "disabled"); CHECK(!marker.extensionCompatible());
-    setText("peer", "EDF6DN_EXT", "af-support/2");
-    copyFails(1); CHECK(!marker.extensionCompatible()); copyFails(0);
-    ready(false); CHECK(!marker.extensionCompatible());
+    CHECK(profile(marker, "peer") == Profile::Compatible); // the same observed identity survives an incomplete EOS snapshot
+    setText("peer", "EDF6DN_EXT", "disabled"); CHECK(profile(marker, "peer") == Profile::Incompatible);
+    clear("peer"); CHECK(profile(marker, "peer") == Profile::Incompatible); // a missing snapshot does not lift a refusal
+    setText("peer", "EDF6DN_EXT", "af-support/3");
+    copyFails(1); CHECK(!ready(marker)); copyFails(0);
+    afReady(false); CHECK(!ready(marker));
     marker.memberJoined(); marker.tick(); tick(nullptr);
     CHECK(published("EDF6DN_EXT") == "disabled");
-    ready(true); CHECK(marker.extensionCompatible()); // actual local module, not its stale EOS marker, decides local capability
+    afReady(true); CHECK(ready(marker)); // actual local module, not its stale EOS marker, decides local capability
     marker.memberJoined(); marker.tick(); tick(nullptr);
-    CHECK(marker.extensionCompatible());
-
-    // Discover capabilities with identities before world sealing, then model EOS losing those attributes.
-    marker.memberIdentities(); clear("self"); clear("peer");
-    CHECK(marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_EXT", "disabled"); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    clear("peer"); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_EXT", "af-support/2"); CHECK(marker.extensionCompatible({"self", "peer"}));
+    CHECK(profile(marker, "peer") == Profile::Compatible);
     // Same PUID, replacement process identity: an absent profile cannot inherit the old grant.
     clear("peer"); setText("peer", "EDF6DN_ID", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    marker.memberIdentities(); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_EXT", "af-support/2"); CHECK(marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_ID", "invalid"); CHECK(!marker.extensionCompatible({"self", "peer"}));
+    marker.memberIdentities(); CHECK(profile(marker, "peer") == Profile::Unknown);
+    setText("peer", "EDF6DN_EXT", "af-support/3"); CHECK(profile(marker, "peer") == Profile::Compatible);
+    setText("peer", "EDF6DN_ID", "invalid"); CHECK(profile(marker, "peer") != Profile::Compatible);
     setText("peer", "EDF6DN_ID", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    CHECK(marker.extensionCompatible({"self", "peer"}));
-    marker.memberGone("peer"); clear("peer"); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_EXT", "af-support/2"); CHECK(!marker.extensionCompatible({"self", "peer"}));
+    CHECK(profile(marker, "peer") == Profile::Compatible);
+    marker.memberGone("peer"); clear("peer"); CHECK(profile(marker, "peer") == Profile::Unknown);
     setText("peer", "EDF6DN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    marker.memberIdentities(); CHECK(marker.extensionCompatible({"self", "peer"}));
+    setText("peer", "EDF6DN_EXT", "af-support/3");
+    marker.memberIdentities(); CHECK(profile(marker, "peer") == Profile::Compatible);
+    // A new room starts with nothing observed.
     lobby("replacement-room", "self"); add("peer");
     marker.entered(reinterpret_cast<EOS_HLobby>(1), "replacement-room", user("self"), true);
-    clear("peer"); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    setText("peer", "EDF6DN_EXT", "af-support/2"); marker.memberIdentities();
-    CHECK(marker.extensionCompatible({"self", "peer"}));
-    remove("peer"); CHECK(!marker.extensionCompatible({"self", "peer"})); add("peer");
+    clear("peer"); CHECK(profile(marker, "peer") == Profile::Unknown);
     marker.left(); lobby("room", "self"); add("peer");
     marker.entered(reinterpret_cast<EOS_HLobby>(1), "room", user("self"), true);
-    clear("peer"); CHECK(!marker.extensionCompatible({"self", "peer"}));
-    setText("peer", "EDF6DN_EXT", "af-support/2");
-    CHECK(!marker.extensionCompatible({"self", "peer"}));
     setText("peer", "EDF6DN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    marker.memberIdentities(); CHECK(marker.extensionCompatible({"self", "peer"}));
+    setText("peer", "EDF6DN_EXT", "af-support/3");
+    marker.memberIdentities(); CHECK(profile(marker, "peer") == Profile::Compatible);
 
-    // Drive the actual EOS-tick publisher, not a hand-fed DirectNet room snapshot.
-    // AF supplies a real atomic ABI snapshot; marker reads the fake SDK; live
-    // routes use independent signed identities and production UDP handshakes.
-    auto net = std::make_shared<dn::DirectNet>();
-    dn::DirectNet remote;
-    dn::DirectOptions hostOptions;
-    hostOptions.mode = dn::Mode::Host; hostOptions.listenPort = 0;
-    hostOptions.testBindLoopback = dn::DirectOptions::Loopback::V4;  // loopback only: no firewall prompt
-    hostOptions.identity = dn::Identity::generate();
-    auto peerIdentity = dn::Identity::generate();
-    setText("peer", "EDF6DN_ID", peerIdentity->commitment().c_str());
-    hostOptions.memberIds = {{"peer", peerIdentity->commitment()}};
-    CHECK(net->start(hostOptions)); net->setLocalUser("self");
-    dn::DirectOptions joinOptions;
-    joinOptions.mode = dn::Mode::Join; joinOptions.listenPort = 0;
-    joinOptions.testBindLoopback = dn::DirectOptions::Loopback::V4;
-    joinOptions.hostAddress = "127.0.0.1:" + std::to_string(net->boundPort());
-    joinOptions.roomOwner = "self"; joinOptions.roomOwnerIdentity = hostOptions.identity->commitment();
-    joinOptions.identity = peerIdentity;
-    CHECK(remote.start(joinOptions)); remote.setLocalUser("peer");
+    // The actual EOS-tick publisher against the real marker, AF ABI and extension sessions: the room's facts, per
+    // peer. A member that is not compatible is UNAVAILABLE without holding the others back.
+    dn::ext::ExtNet net;
+    net.setCarrier(dn::ext::Via::Eos, std::make_shared<Nowhere>());
+    net.setLocalUser("self");
     dn::RoomView view; view.reset("self", {"self", "peer"});
+    std::map<std::string, Profile> seen;
     auto publish = [&] {
-        dn::publishExtensionRoom(net, marker, view, "room", false);
-        EDF6CoopSnapshot state{}; net->extensionSnapshot(state); return state;
+        dn::publishExtensionRoom(net, marker, view, "room", false, &seen);
+        EDF6CoopRoomStatus room{}; room.size = sizeof(room); net.roomStatus(room); return room;
     };
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!publish().ready && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    const auto stable = publish();
-    CHECK(stable.ready && stable.peerCount == 1);
+    auto first = publish();
+    CHECK(first.ready && first.isHost && first.peerCount == 1 && first.worldEpoch == 7);
+    CHECK(seen.size() == 1 && seen["peer"] == Profile::Compatible);
+    CHECK(net.unreachable().empty()); // just listed: within the admission time
     add("lobby-only"); view.admit("lobby-only", dn::kJoined);
-    CHECK(!view.awaitingHost());
     auto after = publish();
-    CHECK(after.ready && after.generation == stable.generation && after.peerCount == 1);
-    setText("lobby-only", "EDF6DN_EXT", "af-support/1");
-    after = publish(); CHECK(after.ready && after.generation == stable.generation);
-    // A missing advertised address does not mean that the room owner changed.
-    setText("self", "EDF6DN_ADDR", "");
-    after = publish(); CHECK(after.ready && after.generation == stable.generation);
-    dn::invalidateExtensionParticipant("lobby-only");
-    after = publish(); CHECK(after.ready && after.generation == stable.generation);
+    CHECK(after.ready && after.rosterVersion == first.rosterVersion); // a lobby-only member is not in the world
+    CHECK(seen.count("lobby-only") && seen["lobby-only"] == Profile::Unknown); // admission sees it all the same
+    setText("lobby-only", "EDF6DN_EXT", "af-support/2");
+    publish(); CHECK(seen["lobby-only"] == Profile::Incompatible);
     remove("lobby-only"); view.admit("lobby-only", dn::kLeft);
-    after = publish(); CHECK(after.ready && after.generation == stable.generation);
-    clear("peer");
-    after = publish(); CHECK(after.ready && after.generation == stable.generation); // same authenticated link and world
-    setText("peer", "EDF6DN_EXT", "disabled"); CHECK(!publish().ready); // explicit revocation still closes it
-    clear("peer"); CHECK(!publish().ready); // a later missing snapshot cannot resurrect a revoked grant
-    setText("peer", "EDF6DN_EXT", "af-support/2"); CHECK(publish().ready);
+    after = publish(); CHECK(after.ready && after.rosterVersion == first.rosterVersion);
+    setText("peer", "EDF6DN_EXT", "disabled");
+    after = publish();
+    CHECK(after.ready && after.peerCount == 1 && seen["peer"] == Profile::Incompatible); // the room stays; the peer is out
+    setText("peer", "EDF6DN_EXT", "af-support/3"); publish(); CHECK(seen["peer"] == Profile::Compatible);
     owner("peer"); view.promoted("peer", GetTickCount64());
-    CHECK(!publish().ready); // genuine host migration is not an ignored lobby change
-    dn::invalidateExtensionTransport(); remote.stop(); net->stop();
-    marker.left(); CHECK(!marker.extensionCompatible());
+    after = publish();
+    CHECK(after.rosterVersion != first.rosterVersion && !after.isHost); // a new host is a new room
+    afReady(false); CHECK(!publish().ready); afReady(true);
+    marker.left(); CHECK(!ready(marker));
     FreeLibrary(af);
     if (argc == 4) {
         const HMODULE legacy = LoadLibraryA(argv[3]);
@@ -180,8 +167,8 @@ int main(int argc, char** argv) {
         if (legacy) {
             marker.entered(reinterpret_cast<EOS_HLobby>(1), "room", user("self"), true);
             marker.tick(); tick(nullptr);
-            // Protocol 2 without the successful-creation observer is incompatible.
-            CHECK(published("EDF6DN_EXT") == "disabled" && !marker.extensionCompatible());
+            // Without the successful-creation observer the profile is not offered.
+            CHECK(published("EDF6DN_EXT") == "disabled" && !ready(marker));
             FreeLibrary(legacy);
         }
     }

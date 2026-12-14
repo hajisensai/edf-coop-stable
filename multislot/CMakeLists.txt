@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # EDF6Coop: the room part (src/ here) and the direct-link part (../src) as one plugin, EDF6Coop.dll.
-project(EDF6Coop VERSION 2.10.0 LANGUAGES CXX)
+project(EDF6Coop VERSION 2.11.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -105,7 +105,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_D
 # part's sources define themselves).
 set(DIRECTNET_DIR "${CMAKE_SOURCE_DIR}/../src")
 set(DIRECTNET_CORE log auth wire reliable direct_net netif config iat hold traffic updater upnp room_view
-    fake_lobby extension_transport extension_bridge)
+    fake_lobby ext_net extension_bridge)
 list(TRANSFORM DIRECTNET_CORE PREPEND "${DIRECTNET_DIR}/")
 list(TRANSFORM DIRECTNET_CORE APPEND ".cpp")
 set(DIRECTNET_DEFINES WIN32_LEAN_AND_MEAN NOMINMAX _WINSOCK_DEPRECATED_NO_WARNINGS _CRT_SECURE_NO_WARNINGS)
@@ -375,11 +375,11 @@ target_compile_definitions(DirectNetTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(DirectNetTests PRIVATE /W4 /WX /utf-8 /EHsc)
 target_link_libraries(DirectNetTests PRIVATE DirectNetCore)
 add_test(NAME DirectNet COMMAND DirectNetTests)
-add_executable(ExtensionTransportTests "${CMAKE_SOURCE_DIR}/../tests/extension_transport_test.cpp")
-target_compile_definitions(ExtensionTransportTests PRIVATE ${DIRECTNET_DEFINES})
-target_compile_options(ExtensionTransportTests PRIVATE /W4 /WX /utf-8 /EHsc)
-target_link_libraries(ExtensionTransportTests PRIVATE DirectNetCore)
-add_test(NAME ExtensionTransport COMMAND ExtensionTransportTests)
+add_executable(ExtNetTests "${CMAKE_SOURCE_DIR}/../tests/ext_net_test.cpp")
+target_compile_definitions(ExtNetTests PRIVATE ${DIRECTNET_DEFINES})
+target_compile_options(ExtNetTests PRIVATE /W4 /WX /utf-8 /EHsc)
+target_link_libraries(ExtNetTests PRIVATE DirectNetCore)
+add_test(NAME ExtNet COMMAND ExtNetTests)
 add_executable(WorldAdmissionTests "${CMAKE_SOURCE_DIR}/../tests/world_admission_test.cpp")
 target_compile_definitions(WorldAdmissionTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(WorldAdmissionTests PRIVATE /W4 /WX /utf-8 /EHsc)

@@ -352,8 +352,6 @@ void DirectNet::stop() {
         dials_.clear();
         intros_.clear();
         inbox_.clear();
-        resetExtensionLocked();
-        extensionRoom_.clear();
         lastDataMs_.clear();
         closesocket(sock_);
         sock_ = INVALID_SOCKET;
@@ -365,8 +363,6 @@ void DirectNet::stop() {
 void DirectNet::setLocalUser(const std::string& puid) {
     std::lock_guard<std::mutex> lock(mu_);
     if (puid == localPuid_) return;
-    extensionRoom_.clear();
-    resetExtensionLocked();
     if (!localPuid_.empty()) {
         // Signed in as a different EOS user: every link was bound to the old identity.
         logf("DIRECT local user changed %s -> %s, resetting links", shortId(localPuid_).c_str(),
@@ -379,7 +375,6 @@ void DirectNet::setLocalUser(const std::string& puid) {
         dials_.clear();
         intros_.clear();
         inbox_.clear();
-        resetExtensionLocked();
         lastDataMs_.clear();
         newLocalSession();
     }
@@ -389,14 +384,6 @@ void DirectNet::setLocalUser(const std::string& puid) {
 
 void DirectNet::setMemberIdentities(std::map<std::string, std::string> commitments) {
     std::lock_guard<std::mutex> lock(mu_);
-    for (const auto& peer : extensionPeers_) {
-        const auto old = memberIds_.find(peer), next = commitments.find(peer);
-        if ((old == memberIds_.end()) != (next == commitments.end()) ||
-            (old != memberIds_.end() && next != commitments.end() && old->second != next->second)) {
-            resetExtensionLocked();
-            break;
-        }
-    }
     memberIds_ = std::move(commitments);
     for (auto it = seen_.begin(); it != seen_.end();)  // bounded by the room, not by what anyone claims
         it = memberIds_.count(it->first) ? std::next(it) : seen_.erase(it);
@@ -405,7 +392,6 @@ void DirectNet::setMemberIdentities(std::map<std::string, std::string> commitmen
 void DirectNet::setRoomOwner(const std::string& puid, const std::string& commitment) {
     std::lock_guard<std::mutex> lock(mu_);
     if (roomOwner_ != puid || roomOwnerId_ != commitment) {
-        resetExtensionLocked();
         if (hostLink_) dropHostLink("room owner/identity changed; discard its old admission and authenticate again");
         hostRoom_.clear();
         hostRoomFrom_.clear();
@@ -416,7 +402,6 @@ void DirectNet::setRoomOwner(const std::string& puid, const std::string& commitm
 }
 
 void DirectNet::newLocalSession() {
-    resetExtensionLocked();
     localNonce_ = randomNonce();
     localSession_ = identity_ ? identity_->nextSession() : 0;
     cookie_.reset();
@@ -724,6 +709,42 @@ bool DirectNet::anyLinkAlive(uint64_t windowMs) {
     return hostLink_ && hostLink_->up && now - hostLink_->lastRecvMs <= windowMs;
 }
 
+bool DirectNet::sendExt(const std::string& peer, const uint8_t* data, size_t size) {
+    if (!data || !size || size > kMaxPayload) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    Link* link = nullptr;
+    if (opt_.mode == Mode::Host) {
+        auto it = clients_.find(peer);
+        if (it != clients_.end()) link = &it->second;
+    } else if (hostLink_ && hostLink_->puid == peer) {
+        link = &*hostLink_;
+    }
+    if (!link || !link->up) return false;
+    Message m;
+    m.type = MsgType::Ext;
+    m.epoch = link->epoch;
+    m.data.payload.assign(data, data + size);
+    std::vector<uint8_t> dg = encode(m, opt_.key);
+    return sendSealed(*link, dg);
+}
+
+bool DirectNet::extRoute(const std::string& peer, uint64_t freshMs) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const Link* link = nullptr;
+    if (opt_.mode == Mode::Host) {
+        auto it = clients_.find(peer);
+        if (it != clients_.end()) link = &it->second;
+    } else if (hostLink_ && hostLink_->puid == peer) {
+        link = &*hostLink_;
+    }
+    return link && link->up && !congested(*link) && nowMs() - link->lastRecvMs <= freshMs;
+}
+
+void DirectNet::setExtSink(ExtSink sink) {
+    std::lock_guard<std::mutex> lock(mu_);
+    extSink_ = std::move(sink);
+}
+
 void DirectNet::setActive(bool active) {
     std::lock_guard<std::mutex> lock(mu_);
     if (active == active_) return;
@@ -752,8 +773,6 @@ void DirectNet::setActive(bool active) {
     roomPages_ = {};
     // Unread game packets and their diagnostics belong to the room just left, not the next one.
     inbox_.clear();
-    resetExtensionLocked();
-    extensionRoom_.clear();
     lastDataMs_.clear();
     // The room's member lists belong to the room: the next one starts with nothing said.
     roomMembers_.clear();
@@ -806,6 +825,7 @@ std::vector<std::string> DirectNet::rosterLocked() const {
 
 WireTraffic DirectNet::takeWireTraffic() {
     WireTraffic t{wireOut_.exchange(0), wireIn_.exchange(0), relayed_.exchange(0)};
+    t.packetsOut = wirePacketsOut_.exchange(0);
     t.direct = directOut_.exchange(0);
     t.viaRelay = viaRelayOut_.exchange(0);
     t.stateShed = stateShed_.exchange(0);
@@ -871,6 +891,7 @@ std::string DirectNet::statusLine() {
 bool DirectNet::sendRaw(const std::vector<uint8_t>& dg, const sockaddr_storage& to, int toLen) {
     if (testBlackhole_) return true;
     wireOut_ += dg.size();
+    ++wirePacketsOut_;
     if (opt_.testDropRate > 0.0) {
         static thread_local std::mt19937 rng(12345);
         if (std::uniform_real_distribution<double>(0.0, 1.0)(rng) < opt_.testDropRate) return true;
@@ -925,12 +946,9 @@ void DirectNet::sendData(Link& link, DataMsg msg, uint64_t now) {
     // is not repaired here: state is replaced by the next one, and an event or control datagram is the game's to
     // resend (and goes over two paths).
     link.lastDataMs = now;
-    // The extension namespace has an ordered domain of its own (Link::xtx), and is never upgraded: a reliable
-    // extension message is numbered there, a state message (class State) goes unnumbered.
-    const bool extension = msg.socketName == kExtensionSocket && msg.channel == kExtensionChannel;
-    bool upgraded = !extension && msg.reliability == 0 && opt_.upgradeUnreliable && msg.cls == 0;
+    bool upgraded = msg.reliability == 0 && opt_.upgradeUnreliable && msg.cls == 0;
     bool tracked = msg.reliability != 0 || upgraded;
-    ReliableSender& tx = extension ? link.xtx : link.tx;
+    ReliableSender& tx = link.tx;
     msg.seq = tracked ? tx.nextSeq() : 0;
     uint32_t seq = msg.seq;
     m.data = std::move(msg);
@@ -956,7 +974,6 @@ void DirectNet::deliverLocal(DataMsg msg) {
 }
 
 void DirectNet::routeData(DataMsg msg) {
-    if (extensionPacket(msg)) return;
     if (msg.dst == localPuid_) {
         deliverLocal(std::move(msg));
         return;
@@ -1005,7 +1022,6 @@ bool DirectNet::takeRelayBudget(size_t bytes, uint64_t now) {
 }
 
 void DirectNet::sendLink(Link& link, Message m) {
-    if (testDropAcks_ && (m.type == MsgType::Ack || m.type == MsgType::ExtAck)) return; // transport-ACK loss fixture
     m.epoch = link.epoch;
     std::vector<uint8_t> dg = encode(m, opt_.key);
     sendSealed(link, dg);
@@ -1054,8 +1070,10 @@ void DirectNet::onLinkCommon(Link& link, const Message& m, uint64_t now) {
         case MsgType::Ack:
             link.tx.onAck(m.ack, now);
             break;
-        case MsgType::ExtAck:
-            link.xtx.onAck(m.ack, now);
+        case MsgType::Ext:
+            // Only between a host and its client (the extension sessions are a star), from the link's
+            // authenticated peer.
+            if (!link.peer && extSink_) extSink_(link.puid, m.data.payload.data(), m.data.payload.size());
             break;
         case MsgType::Data:
         case MsgType::Forward: {
@@ -1066,14 +1084,6 @@ void DirectNet::onLinkCommon(Link& link, const Message& m, uint64_t now) {
             }
             std::vector<DataMsg> ready;
             Message ack;
-            if (m.type == MsgType::Data && extensionOrdered(m.data)) {
-                // The extension ordered domain: its own sequence space and acknowledgements.
-                ack.type = MsgType::ExtAck;
-                ack.ack = link.xrx.onData(m.data, ready);
-                sendLink(link, ack);
-                for (auto& d : ready) routeData(std::move(d));
-                break;
-            }
             ack.type = MsgType::Ack;
             ack.ack = m.type == MsgType::Data ? link.rx.onData(m.data, ready) : link.rx.onForward(m.forward.floor, ready);
             sendLink(link, ack);
@@ -1660,8 +1670,6 @@ void DirectNet::tick(uint64_t now) {
         // A resent packet goes out with a new counter: the peer takes every counter once, and must be
         // able to acknowledge again a packet whose acknowledgement was lost.
         link.tx.poll(now, [&](std::vector<uint8_t>& dg) { return sendSealed(link, dg); }, retransmitBudget_.get());
-        // Nothing in the extension domain expires, so it never owes a Forward.
-        link.xtx.poll(now, [&](std::vector<uint8_t>& dg) { return sendSealed(link, dg); }, retransmitBudget_.get());
         if (auto floor = link.tx.forwardDue(now)) {
             Message f;
             f.type = MsgType::Forward;
@@ -1681,10 +1689,9 @@ void DirectNet::tick(uint64_t now) {
     // True (and logged) when `link` has to close: silent too long, stuck on a packet the game sent
     // reliably, or holding more unacknowledged data than a working peer ever lets pile up.
     auto closing = [&](const Link& link, const char* who) {
-        if (link.tx.overloaded() || link.xtx.overloaded()) {
-            logf("DIRECT %s dropped: %zu packets (%zu KB) sent but never acknowledged (%zu of them extension)", who,
-                 link.tx.pendingCount() + link.xtx.pendingCount(), (link.tx.pendingBytes() + link.xtx.pendingBytes()) / 1024,
-                 link.xtx.pendingCount());
+        if (link.tx.overloaded()) {
+            logf("DIRECT %s dropped: %zu packets (%zu KB) sent but never acknowledged", who, link.tx.pendingCount(),
+                 link.tx.pendingBytes() / 1024);
             return true;
         }
         if (now - link.lastRecvMs > opt_.linkTimeoutMs) {
@@ -1692,7 +1699,7 @@ void DirectNet::tick(uint64_t now) {
                  static_cast<unsigned long long>(now - link.lastRecvMs), opt_.linkTimeoutMs, link.tx.pendingCount());
             return true;
         }
-        if (uint64_t age = std::max(link.tx.oldestReliableAgeMs(now), link.xtx.oldestReliableAgeMs(now));
+        if (uint64_t age = link.tx.oldestReliableAgeMs(now);
             age > opt_.stallTimeoutMs) {
             logf("DIRECT %s stalled: a packet the game sent reliably is unacknowledged after %llu ms (limit %u ms) "
                  "although the peer answers (last heard %llu ms ago); %zu packets unacknowledged, %llu resends",
@@ -1986,10 +1993,9 @@ bool DirectNet::onPeerDatagram(const Received& r, const sockaddr_storage& from, 
         return true;
     }
     if (m.type == MsgType::Data && (m.data.src != puid || m.data.dst != localPuid_)) return true;
-    // Extensions have one ordered path, through the authenticated room host.
-    if (m.type == MsgType::Data && (m.data.socketName == kExtensionSocket || m.data.channel == kExtensionChannel)) return true;
+    if (m.type == MsgType::Ext) return true;  // extension sessions are a star: never between joiners
     if (!isLinkScoped(m.type) || m.type == MsgType::Roster || m.type == MsgType::Room || m.type == MsgType::PeerQuery ||
-        m.type == MsgType::PeerInfo || m.type == MsgType::ExtAck)
+        m.type == MsgType::PeerInfo)
         return true;  // the host's business, not a joiner's
     onLinkCommon(*link, m, now);
     return true;

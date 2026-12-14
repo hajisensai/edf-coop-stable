@@ -1267,6 +1267,84 @@ int WorldAdmission(Machine& machine, bool host) {
     return acknowledged && state.callbacks == 1 && state.entered.result == 0 ? 0 : 1;
 }
 
+// Extension ABI v3 with no configuration (DirectNet Mode=off, as every installation starts): All Forces' world is
+// the room's two members; each side finds its peer READY over the game's own EOS P2P (path EOS), sends 64 reliable
+// messages over the 8 lanes plus one broadcast and one state, and receives the other side's, each lane in order.
+// The game's P2P receive runs every frame as it does in the game (PollP2P): extension packets must not be lost to it.
+int ExtZero(Machine& machine, bool host) {
+    Room room;
+    if (!EnterRoom(machine, host, room)) return 1;
+    const Seen seen = LookAtRoom(machine, room.lobby);
+    std::string ids;
+    for (const auto& id : seen.members) ids += (ids.empty() ? "" : "\n") + id;
+    const auto setParticipants = reinterpret_cast<void (EDF6COOP_CALL *)(uint64_t, const char*)>(
+        GetProcAddress(GetModuleHandleW(L"EDF6VehicleCrew.dll"), "FakeAF_SetParticipants"));
+    const auto getApi = reinterpret_cast<EDF6CoopGetExtensionApiFn>(
+        GetProcAddress(GetModuleHandleA("EDF6Coop.dll"), "EDF6CoopGetExtensionApi"));
+    EDF6CoopExtensionApi api{};
+    if (!setParticipants || !getApi || !getApi(EDF6COOP_EXTENSION_VERSION, sizeof(api), &api)) {
+        Result("ext", "no AF test profile or no extension ABI v3");
+        return 1;
+    }
+    setParticipants(9, ids.c_str());
+    EDF6CoopRoomStatus status{};
+    EDF6CoopPeerStatus peer{};
+    const ULONGLONG started = GetTickCount64();
+    const bool ready = TickUntil(machine, 40000, [&] {
+        PollP2P(machine);
+        status = {};
+        status.size = sizeof(status);
+        peer = {};
+        peer.size = sizeof(peer);
+        return api.room(&status) && status.ready && status.peerCount == 1 && api.peer(status.rosterVersion, 0, &peer) &&
+               peer.state == EDF6COOP_PEER_READY;
+    });
+    Result("ext-ready", "%s path=%u host=%u", ready ? "ready" : "never", peer.path, status.isHost);
+    if (!ready) return 1;
+    Result("ext-ready-ms", "%llu", GetTickCount64() - started);
+    constexpr uint32_t kCount = 64;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const uint32_t word[2] = {i % EDF6COOP_EXTENSION_LANES, i / EDF6COOP_EXTENSION_LANES};
+        if (api.send(peer.generation, &peer.id, word[0], word, sizeof(word), 0, 0) != EDF6COOP_EXTENSION_SEND_ACCEPTED) {
+            Result("ext", "send %u refused", i);
+            return 1;
+        }
+    }
+    const uint32_t tag = 0xB0ADCA57;
+    const uint32_t broadcast = api.broadcast(status.rosterVersion, 3, &tag, sizeof(tag), 0, 0);
+    const uint32_t state = api.sendState(peer.generation, &peer.id, 77, &tag, sizeof(tag));
+    api.flush();
+    uint32_t next[EDF6COOP_EXTENSION_LANES]{}, reliable = 0, broadcasts = 0, states = 0, disorder = 0;
+    std::vector<EDF6CoopExtensionMessage> messages(64);
+    std::vector<uint8_t> buffer(64 * EDF6COOP_EXTENSION_MAX_PAYLOAD);
+    const bool received = TickUntil(machine, 30000, [&] {
+        PollP2P(machine);
+        uint32_t count = 0;
+        while (api.poll(status.rosterVersion, messages.data(), 64, buffer.data(), static_cast<uint32_t>(buffer.size()), &count) && count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& m = messages[i];
+                if (m.flags & EDF6COOP_EXTENSION_MESSAGE_STATE) ++states;
+                else if (m.flags & EDF6COOP_EXTENSION_MESSAGE_BROADCAST) ++broadcasts;
+                else if (m.bytes == 8) {
+                    uint32_t word[2];
+                    std::memcpy(word, buffer.data() + m.offset, sizeof(word));
+                    if (word[0] != m.lane || word[1] != next[m.lane]++) ++disorder;
+                    ++reliable;
+                }
+            }
+        }
+        return reliable == kCount && broadcasts == 1;
+    });
+    Result("ext-received", "reliable=%u broadcast=%u state=%u disorder=%u sent-broadcast=%u sent-state=%u", reliable,
+           broadcasts, states, disorder, broadcast, state);
+    // Keep the session up while the other side may still wait for its retransmissions.
+    TickUntil(machine, 3000, [&] {
+        PollP2P(machine);
+        return false;
+    });
+    return received && disorder == 0 ? 0 : 1;
+}
+
 int FullRoom(Machine& machine, bool host) {
     ListenToMembers(machine);
     Room room;
@@ -1503,6 +1581,7 @@ int RunRole(Machine& machine, const std::string& role) {
     if (step == "fulljoin") return FullJoin(machine);
     if (step == "worldadmission") return WorldAdmission(machine, host);
     if (step == "worldfeed") return WorldFeed(machine, host);
+    if (step == "extzero") return ExtZero(machine, host);
     if (step.rfind("slots-", 0) == 0) return SlotRoom(machine, step.substr(6));
     Result("role", "unknown role %s", role.c_str());
     return 2;

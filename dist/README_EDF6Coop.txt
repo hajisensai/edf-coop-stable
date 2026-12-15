@@ -1,4 +1,4 @@
-EDF6Coop 2.10.0 - bigger and steadier online co-op for EARTH DEFENSE FORCE 6
+EDF6Coop 2.11.0 - bigger and steadier online co-op for EARTH DEFENSE FORCE 6
 Project page: https://github.com/hajisensai/edf-coop-stable
 中文: README_EDF6Coop_zh.txt / 日本語: README_EDF6Coop_ja.txt
 If something goes wrong, open an Issue and attach Mods\Plugins\EDF6Coop.log.
@@ -21,8 +21,11 @@ Going back is a rename: delete EDF6Coop.dll and remove ".disabled" from the old 
 [Room sizes: the host picks]
 One package serves every room size. F2 / left-stick click cycles OFF, 8, 10, 12, 16, 24, 32, 48, 64,
 128, 256, 512 and 1024. The INI also accepts RoomSize=2..1024; 0 is the normal four-player mode.
-Everyone in a modded room must run 2.10.0 (All Forces online play needs it too: six soldier classes): network protocol 4 is not compatible
-with 2.6.0-2.8.0 (protocol 3) or older, and the host removes members on another protocol; 2.4.x modded rooms are not compatible either. Normal four-player rooms remain available.
+Everyone in a modded room must run 2.11.0 (All Forces online play needs it too): network protocol 5 is not compatible
+with 2.10.0 (protocol 4) or older, and the host removes members on another protocol; 2.4.x modded rooms are not compatible either. Normal four-player rooms remain available.
+All Forces rooms need no setup: its messages travel over the game's own connection, and over a direct link when one comes up.
+The host of an All Forces room removes members whose All Forces does not speak the same extension version (af-support/3)
+or that it cannot reach within 30 seconds of first hearing them; the room lists the required version.
 All Forces (EDF6 All Forces): 2.7.0 goes with the All Forces builds that publish their room protocol (protocol 2)
 and is needed for their rooms. Older All Forces builds keep working with 2.7.0 in their own (protocol 1) rooms,
 as with 2.6.1. Players of the two All Forces generations cannot share a room; update All Forces to play together.
@@ -103,7 +106,7 @@ both need 2.2.0 or later.
 
 [Automatic updates]
 At game start EDF6Coop fetches a newer release from GitHub; it runs from the next start. (2.2.x of every
-room size updates to the same 2.10.0.)
+room size updates to the same 2.11.0.)
 The lower left of the menu (outside a room) says what happened: "EDF6Coop 2.3.2 (latest)",
 "EDF6Coop 2.3.1 -> 2.3.2 downloaded, restart the game", then after the restart
 "EDF6Coop 2.3.2 (updated from 2.3.1)". A failure says "update failed, see EDF6Coop.log".

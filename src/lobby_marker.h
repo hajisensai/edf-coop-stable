@@ -14,6 +14,7 @@
 
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -87,10 +88,17 @@ public:
     // The members our copy of the lobby lists now (EOS ids), or nothing when we have no copy (`known` false).
     // EOS calls: run on the EOS tick only.
     std::vector<std::string> members(bool* known);
-    // A profile observed in this room belongs to that member's identity commitment.
-    // EOS losing a snapshot attribute does not change the authenticated process.
-    // Unknown/replaced identities, explicit incompatible profiles and absent members fail closed.
-    bool extensionCompatible(const std::vector<std::string>& participants = {});
+    // The extension profile (kExtensionProfile, extension ABI v3) of every member of our lobby but us: Compatible
+    // when it published it under the identity commitment it publishes now, Incompatible when it published anything
+    // else (another version, "disabled"), Unknown while it published nothing. EOS losing an attribute is not a
+    // revocation. False (and `out` empty) while our own All Forces is not loaded or there is no copy of the lobby.
+    // EOS calls: run on the EOS tick only.
+    enum class ExtensionProfile { Unknown, Compatible, Incompatible };
+    bool extensionProfiles(std::map<std::string, ExtensionProfile>& out);
+    static constexpr const char* kExtensionProfile = "af-support/3";
+    // What a host running All Forces requires of its room, published on its member.
+    static constexpr const char* kExtensionRequiredKey = "EDF6DN_EXT_REQUIRED";
+    static constexpr const char* kExtensionRequired = "af-support/3 (EDF6Coop 2.11.0+, All Forces with extension ABI v3)";
 
 private:
     // Copies member attribute `key` of `member` as a string ("" when absent). Caller holds mu_.
@@ -130,6 +138,7 @@ private:
     bool roomFeedOn_ = true;
     std::map<std::string, std::string> identities_;  // member -> identity commitment seen since it joined
     std::map<std::string, std::string, std::less<>> extensionIdentities_; // compatible profile -> the identity it was observed with
+    std::set<std::string> extensionRefused_;  // members that published another profile
     std::string extensionProblem_;
     std::string knownOwner_, knownOwnerAddress_;  // the last address seen advertised, and by whom
 };

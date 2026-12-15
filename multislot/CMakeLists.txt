@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # EDF6Coop: the room part (src/ here) and the direct-link part (../src) as one plugin, EDF6Coop.dll.
-project(EDF6Coop VERSION 2.10.0 LANGUAGES CXX)
+project(EDF6Coop VERSION 2.11.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
@@ -105,7 +105,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_D
 # part's sources define themselves).
 set(DIRECTNET_DIR "${CMAKE_SOURCE_DIR}/../src")
 set(DIRECTNET_CORE log auth wire reliable direct_net netif config iat hold traffic updater upnp room_view
-    fake_lobby extension_transport extension_bridge)
+    fake_lobby ext_net extension_bridge)
 list(TRANSFORM DIRECTNET_CORE PREPEND "${DIRECTNET_DIR}/")
 list(TRANSFORM DIRECTNET_CORE APPEND ".cpp")
 set(DIRECTNET_DEFINES WIN32_LEAN_AND_MEAN NOMINMAX _WINSOCK_DEPRECATED_NO_WARNINGS _CRT_SECURE_NO_WARNINGS)
@@ -375,11 +375,13 @@ target_compile_definitions(DirectNetTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(DirectNetTests PRIVATE /W4 /WX /utf-8 /EHsc)
 target_link_libraries(DirectNetTests PRIVATE DirectNetCore)
 add_test(NAME DirectNet COMMAND DirectNetTests)
-add_executable(ExtensionTransportTests "${CMAKE_SOURCE_DIR}/../tests/extension_transport_test.cpp")
-target_compile_definitions(ExtensionTransportTests PRIVATE ${DIRECTNET_DEFINES})
-target_compile_options(ExtensionTransportTests PRIVATE /W4 /WX /utf-8 /EHsc)
-target_link_libraries(ExtensionTransportTests PRIVATE DirectNetCore)
-add_test(NAME ExtensionTransport COMMAND ExtensionTransportTests)
+add_executable(ExtNetTests "${CMAKE_SOURCE_DIR}/../tests/ext_net_test.cpp")
+target_compile_definitions(ExtNetTests PRIVATE ${DIRECTNET_DEFINES})
+target_compile_options(ExtNetTests PRIVATE /W4 /WX /utf-8 /EHsc)
+target_link_libraries(ExtNetTests PRIVATE DirectNetCore)
+add_test(NAME ExtNet COMMAND ExtNetTests)
+# Measures latency and lane timing on wall-clock: alone, not beside a parallel ctest load.
+set_tests_properties(ExtNet PROPERTIES RUN_SERIAL TRUE)
 add_executable(WorldAdmissionTests "${CMAKE_SOURCE_DIR}/../tests/world_admission_test.cpp")
 target_compile_definitions(WorldAdmissionTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(WorldAdmissionTests PRIVATE /W4 /WX /utf-8 /EHsc)
@@ -434,7 +436,7 @@ target_link_libraries(NetFeatureTests PRIVATE DirectNetPart)
 add_test(NAME NetcodeVersionGate COMMAND NetFeatureTests)
 foreach(scenario netstats versiongate bulk mesh meshblocked meshflap mission8xpress mission32bulk netstatsmixed meshoff joinfull mission8bulklost slotorder mission8bulkcut slotmigrate slotmigratenodirect slotmigrateearlyroom slotgiveup slotchurn slotchurnlate worldadmission
         slotfeed slotfeedrescue slotfeedold slotfeedsession slotfeedboth slotmigratefeed worldfeed worldfeedold
-        worldfeedlatep2p worldfeedclosed worldadmissionclosed)
+        worldfeedlatep2p worldfeedclosed worldadmissionclosed extzero)
     add_test(NAME GameNet_${scenario} COMMAND GameNetTests "${EDF6_GAME_DIR}" "$<TARGET_FILE:EDF6Coop>"
              "$<TARGET_FILE:GameMachine>" "${CMAKE_BINARY_DIR}/gamenettest" ${scenario})
     set_tests_properties(GameNet_${scenario} PROPERTIES SKIP_RETURN_CODE ${GAME_TEST_SKIPPED})
@@ -447,7 +449,7 @@ target_compile_options(NetInterestTests PRIVATE ${WARNINGS})
 target_link_libraries(NetInterestTests PRIVATE DirectNetPart winhttp)
 add_test(NAME NetInterestOnTheWire COMMAND NetInterestTests)
 set_tests_properties(GameNet_worldadmission GameNet_worldfeed GameNet_worldfeedold GameNet_worldfeedlatep2p
-    GameNet_worldfeedclosed GameNet_worldadmissionclosed
+    GameNet_worldfeedclosed GameNet_worldadmissionclosed GameNet_extzero
     PROPERTIES ENVIRONMENT "EDF6NET_AF_PROFILE=$<TARGET_FILE:FakeExtensionProfile>")
 
 add_executable(ModRoomIsolationTests ../tests/mod_room_test.cpp)

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <set>
 
+#include "extension_api.h"
 #include "log.h"
 #include "room_view.h"
 
@@ -25,7 +26,7 @@ bool supportProfileReady() {
     const auto module = GetModuleHandleW(L"EDF6VehicleCrew.dll");
     using Version = uint32_t (__cdecl*)();
     const auto version = reinterpret_cast<Version>(GetProcAddress(module, "EDF6AF_SupportProtocolVersion"));
-    return version && version() == 2 && GetProcAddress(module, "EDF6AF_MissionPlayerCreated");
+    return version && version() == EDF6AF_SUPPORT_PROTOCOL_VERSION && GetProcAddress(module, "EDF6AF_MissionPlayerCreated");
 }
 
 // What Identity::commitment() looks like: 32 lowercase hex digits.
@@ -72,7 +73,7 @@ void LobbyMarker::entered(EOS_HLobby lobby, const char* lobbyId, EOS_ProductUser
     if (!lobby || !lobbyId || !localUser) return;
     std::lock_guard<std::mutex> lock(mu_);
     if (lobby_ != lobby || lobbyId_ != lobbyId || localUser_ != localUser) {
-        marked_.clear();roomFeed_.clear();identities_.clear();extensionIdentities_.clear();extensionProblem_.clear();
+        marked_.clear();roomFeed_.clear();identities_.clear();extensionIdentities_.clear();extensionRefused_.clear();extensionProblem_.clear();
         knownOwner_.clear();knownOwnerAddress_.clear();
     }
     lobby_ = lobby;
@@ -89,6 +90,7 @@ void LobbyMarker::left() {
     roomFeed_.clear();
     identities_.clear();
     extensionIdentities_.clear();
+    extensionRefused_.clear();
     extensionProblem_.clear();
     knownOwner_.clear();
     knownOwnerAddress_.clear();
@@ -114,6 +116,7 @@ void LobbyMarker::memberGone(const std::string& member) {
     roomFeed_.erase(member);
     identities_.erase(member);
     extensionIdentities_.erase(member);
+    extensionRefused_.erase(member);
     if (member == knownOwner_) {
         knownOwner_.clear();
         knownOwnerAddress_.clear();
@@ -171,9 +174,19 @@ void LobbyMarker::tick() {
         EOS_Lobby_AttributeData extension{};
         extension.ApiVersion = 1;
         extension.Key = "EDF6DN_EXT";
-        extension.Value.AsUtf8 = supportProfileReady() ? "af-support/2" : "disabled";
+        extension.Value.AsUtf8 = supportProfileReady() ? kExtensionProfile : "disabled";
         extension.ValueType = 3;
         EOS_LobbyModification_AddMemberAttributeOptions option{1, &extension, 0};
+        r = addMemberAttribute_(mod, &option);
+    }
+    // A host that runs All Forces says what its room requires: members without it are removed (eos_hooks).
+    if (r == EOS_Success && owner_ && supportProfileReady()) {
+        EOS_Lobby_AttributeData required{};
+        required.ApiVersion = 1;
+        required.Key = kExtensionRequiredKey;
+        required.Value.AsUtf8 = kExtensionRequired;
+        required.ValueType = 3;
+        EOS_LobbyModification_AddMemberAttributeOptions option{1, &required, 0};
         r = addMemberAttribute_(mod, &option);
     }
     if (r == EOS_Success && roomFeedOn_) {
@@ -219,33 +232,31 @@ bool LobbyMarker::inLobby() const {
     return !lobbyId_.empty();
 }
 
-bool LobbyMarker::extensionCompatible(const std::vector<std::string>& participants) {
+bool LobbyMarker::extensionProfiles(std::map<std::string, ExtensionProfile>& out) {
+    out.clear();
     std::lock_guard<std::mutex> lock(mu_);
-    if (!supportProfileReady()) return extensionResultLocked(false,"local AF dependency not ready");
+    if (!supportProfileReady()) return extensionResultLocked(false, "local AF dependency not ready");
     EOS_HLobbyDetails details = getMemberCount_ && getMemberByIndex_ ? copyDetailsLocked() : nullptr;
-    if (!details) return extensionResultLocked(false,"no current EOS member roster");
+    if (!details) return extensionResultLocked(false, "no current EOS member roster");
     EOS_LobbyDetails_GetMemberCountOptions countOption{1};
-    const uint32_t count = getMemberCount_(details, &countOption);
-    bool compatible = count > 0 && count <= kMaxMembersRead;
+    const uint32_t count = std::min(getMemberCount_(details, &countOption), kMaxMembersRead);
     const std::string ours = idString(localUser_);
-    std::set<std::string> remaining(participants.begin(), participants.end());
-    for (uint32_t i = 0; compatible && i < count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         EOS_LobbyDetails_GetMemberByIndexOptions memberOption{1, i};
         const auto member = getMemberByIndex_(details, &memberOption);
         const std::string id = idString(member);
-        if (!participants.empty() && !remaining.erase(id)) continue;
-        observeExtensionLocked(details, member);
         // Our own loaded module is authoritative, even when EOS loses our member attributes too.
-        if (!id.empty() && id == ours) continue;
+        if (id.empty() || id == ours) continue;
+        observeExtensionLocked(details, member);
         const auto identity = identities_.find(id);
         const auto profile = extensionIdentities_.find(id);
-        compatible = member && identity != identities_.end() && profile != extensionIdentities_.end() &&
-            identity->second == profile->second;
+        if (identity != identities_.end() && profile != extensionIdentities_.end() && identity->second == profile->second)
+            out[id] = ExtensionProfile::Compatible;
+        else
+            out[id] = extensionRefused_.count(id) ? ExtensionProfile::Incompatible : ExtensionProfile::Unknown;
     }
     releaseDetails_(details);
-    if (!compatible) return extensionResultLocked(false,"participant profile unconfirmed for current identity");
-    if (!remaining.empty()) return extensionResultLocked(false,"actual world participant missing from current lobby");
-    return extensionResultLocked(true,"verified current-room identity profiles");
+    return extensionResultLocked(true, "current-room profiles read");
 }
 
 bool LobbyMarker::extensionResultLocked(bool ready, const char* reason) {
@@ -270,8 +281,13 @@ void LobbyMarker::observeExtensionLocked(EOS_HLobbyDetails details, EOS_ProductU
     std::string profile;
     if (!readAttribute(details, member, "EDF6DN_EXT", &profile)) return; // absence is not a revocation
     const auto known = identities_.find(id);
-    if (profile == "af-support/2" && known != identities_.end()) extensionIdentities_[id] = known->second;
-    else extensionIdentities_.erase(id); // explicit disabled/foreign profile revokes immediately
+    if (profile == kExtensionProfile) {
+        extensionRefused_.erase(id);
+        if (known != identities_.end()) extensionIdentities_[id] = known->second;
+    } else {
+        extensionIdentities_.erase(id); // explicit disabled/foreign profile revokes immediately
+        extensionRefused_.insert(id);
+    }
 }
 
 bool LobbyMarker::isOwner() const {

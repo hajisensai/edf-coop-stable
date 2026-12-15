@@ -102,8 +102,6 @@ int main() {
     CHECK(waitFor([&] { return read().phase == P::Sealed; }));
     CHECK(read().participants.size() == large.participants.size());
     CHECK(!dn::freshWorldEntryAllowed(read()));
-    EDF6CoopSnapshot extension{}; fresh.extensionSnapshot(extension);
-    CHECK(!extension.ready); // admission is deliberately independent of spawn-packet readiness
     host.setRoomMembers(message(lobby));
     CHECK(waitFor([&] { return dn::freshWorldEntryAllowed(read()); }));
     // A different owner invalidates even a previously allowed Lobby manifest immediately.

@@ -14,6 +14,8 @@ namespace multislot {
 //      forwarded hit.
 //   4: extension ABI v2 over direct-link protocol 8: extension state messages (sendState) and an extension
 //      ordered domain of its own on every link (ExtAck), so plugin messages no longer share game sequencing.
-constexpr std::int64_t kNetProtocol = 4;
+//   5: extension ABI v3 over direct-link protocol 9: the extension sessions (ext_net.h) run over EOS and the direct
+//      link, per peer, with lanes; the link's extension domain is gone.
+constexpr std::int64_t kNetProtocol = 5;
 
 }  // namespace multislot

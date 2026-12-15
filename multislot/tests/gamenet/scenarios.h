@@ -1278,6 +1278,21 @@ inline void CheckWorldAdmissionClosed(const std::vector<Spawned>& machines, cons
     Check(g.text.find("the room went while the join waited") != std::string::npos, g.user + " said why its join failed");
 }
 
+// Extension ABI v3 with nothing configured (roles.cpp ExtZero): both machines' peers READY over EOS, everything arrives
+// in lane order, the game's own P2P traffic unharmed.
+inline void CheckExtZero(const std::vector<Spawned>& machines, const gamenet::Network& network) {
+    for (const auto& machine : machines) {
+        Check(Result(machine, "ext-ready").rfind("ready path=1 ", 0) == 0,
+              machine.user + "'s peer became READY over the game's EOS P2P with DirectNet off (" + Result(machine, "ext-ready") + ")");
+        Check(Result(machine, "ext-received") == "reliable=64 broadcast=1 state=1 disorder=0 sent-broadcast=1 sent-state=1" ||
+                  Result(machine, "ext-received") == "reliable=64 broadcast=1 state=0 disorder=0 sent-broadcast=1 sent-state=1",
+              machine.user + " received the other side's 64 messages in lane order and its broadcast (" +
+                  Result(machine, "ext-received") + ")");
+        Check(machine.text.find("EXT REFUSED") == std::string::npos, machine.user + " was not refused by the host");
+    }
+    CheckEosAcceptedAll(network);
+}
+
 inline std::vector<Seat> WorldAdmissionSeats() {
     // Use the established loopback socket setup; the real EOS callback still passes through the production gate.
     auto seats = DirectSeats(2, "worldadmission", "[Test]\r\nLoopbackHosts=1\r\n");
@@ -1310,6 +1325,7 @@ inline void CheckWorldAdmission(const std::vector<Spawned>& machines, const game
 inline const std::vector<Scenario>& NetScenarios() {
     static const std::vector<Scenario> all = {
         {"worldadmission", WorldAdmissionSeats(), 90000, &CheckWorldAdmission},
+        {"extzero", Seats(2, "extzero", BaseIni()), 120000, &CheckExtZero},
         {"worldadmissionclosed", WorldAdmissionSeats(), 90000, &CheckWorldAdmissionClosed, {{"EDF6NET_EPIC_CLOSES", "1"}}},
         {"netstats", Seats(3, "netstats", BaseIni("[Netcode]\r\nStatsSeconds=1\r\n")), 90000, &CheckNetStats,
          {{"EDF6NET_SECONDS", "8"}}},

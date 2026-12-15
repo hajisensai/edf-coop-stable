@@ -1,7 +1,9 @@
 // Test-only AF presence/readiness exports, isolated from the real game/plugin.
 #include "../src/extension_api.h"
 #include <cstring>
+#include <algorithm>
 #include <mutex>
+#include <string>
 static bool ready = true;
 static unsigned version = EDF6AF_SUPPORT_PROTOCOL_VERSION;
 static unsigned missionMode = 0;
@@ -69,11 +71,34 @@ extern "C" __declspec(dllexport) void FakeAF_SetMission(unsigned value) { missio
 extern "C" __declspec(dllexport) uint32_t EDF6COOP_CALL EDF6AF_AllowMissionPlayer(int32_t index) {
     return index == 1 ? 1u : 0u;
 }
+// SetMission(7): All Forces' world is these participants (ids separated by '\n'), at this world epoch: a GameNet room's
+// real members, for the extension transport between machines.
+static std::mutex participantMutex;
+static std::string fakeParticipants;
+static uint64_t fakeEpoch = 0;
+extern "C" __declspec(dllexport) void EDF6COOP_CALL FakeAF_SetParticipants(uint64_t epoch, const char* ids) {
+    const std::lock_guard<std::mutex> lock(participantMutex);
+    fakeEpoch = epoch;
+    fakeParticipants = ids ? ids : "";
+    missionMode = 7;
+}
 extern "C" __declspec(dllexport) uint32_t EDF6COOP_CALL EDF6AF_GetMissionParticipants(
     uint32_t apiVersion, uint32_t outSize, EDF6AFMissionParticipants* out) {
     if (!out || apiVersion != 1 || outSize != sizeof(*out)) return 0;
     *out = {};
     out->size = sizeof(*out);
+    if (missionMode == 7) {
+        const std::lock_guard<std::mutex> lock(participantMutex);
+        out->ready = 1;
+        out->worldEpoch = fakeEpoch;
+        size_t at = 0;
+        while (at < fakeParticipants.size() && out->participantCount < 1024) {
+            const size_t end = std::min(fakeParticipants.find('\n', at), fakeParticipants.size());
+            strncpy_s(out->participants[out->participantCount++].id, fakeParticipants.substr(at, end - at).c_str(), _TRUNCATE);
+            at = end + 1;
+        }
+        return 1;
+    }
     out->ready = missionMode == 1 ? 0u : 1u;
     out->worldEpoch = missionMode == 5 ? 0u : 7u;
     out->participantCount = missionMode == 2 ? 1025u : 2u;

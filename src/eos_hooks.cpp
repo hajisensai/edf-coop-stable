@@ -1,4 +1,5 @@
 #include "eos_hooks.h"
+#include "ext_net.h"
 #include "extension_bridge.h"
 #include "extension_room.h"
 #include "mod_room_compat.h"
@@ -637,6 +638,43 @@ const char* joinHeldBack(const std::string& target) {
     return nullptr;
 }
 
+// --- The extension sessions (ext_net.h): All Forces' messages, over EOS and, when one is up, the direct link ---
+
+// Their EOS carrier: our own P2P socket and channel, unreliable (the sessions repair and order themselves). The game
+// never reads them (hookReceivePacket takes everything on kExtSocket first, on any channel). Our own receive asks for
+// kExtChannel only and drops what comes on it from another socket (no use of ours or the game's sends there).
+constexpr const char* kExtSocket = "EDF6CoopX3";
+constexpr uint8_t kExtChannel = 0xAE;
+// The direct link carries them while it was heard from within this.
+constexpr uint64_t kExtDirectFreshMs = 3000;
+// A host running All Forces removes a member that published no extension profile within this of being seen.
+constexpr uint64_t kExtProfileGraceMs = 30000;
+// A removal that did not take (the member is still listed) is asked for again after this.
+constexpr uint64_t kExtRefuseRetryMs = 5000;
+
+struct ExtGlue {
+    // Never freed: the worker would be joined at unload, under the loader lock.
+    std::shared_ptr<ext::ExtNet>* net = nullptr;
+    std::shared_ptr<ext::EosQueue>* eos = nullptr;
+    // EOS tick only.
+    std::string room;                         // what accepted/unknownSince/refused belong to
+    std::set<std::string> accepted;           // members whose connection on kExtSocket we accepted
+    std::map<std::string, uint64_t> unknownSince;  // host: members seen without a profile, since
+    std::map<std::string, uint64_t> refused;  // host: members removed for the extension, when last asked
+};
+ExtGlue& extGlue() {
+    static ExtGlue* glue = new ExtGlue();
+    return *glue;
+}
+std::shared_ptr<ext::ExtNet> extNet() {
+    ExtGlue& x = extGlue();
+    return x.net ? *x.net : nullptr;
+}
+void extClear(const char* why) {
+    if (auto x = extNet()) x->clearRoom(why);
+}
+void attachExt(DirectNet& net);  // below: every direct link we open feeds the extension sessions
+
 // Whether a status reaches the game: one it already has that way is not repeated, as Epic and the room's
 // host may both report it (room_view.h). That the room ended for us, too, is told once: the host's say
 // may come before Epic's, and by then the view is gone. EDF.dll registers one member-status handler (its
@@ -646,8 +684,10 @@ bool admitStatus(const std::string& lobbyId, const std::string& target, bool sel
     const bool ends = endsRoomForUs(self, status);
     if (ends && !lobbyId.empty() && lobbyId == g.endedRoom) return false;
     if (lobbyId != g.viewRoom) return true;
-    if (status == kPromoted || ends) invalidateExtensionTransport();
-    else if (status != kJoined) invalidateExtensionParticipant(target);
+    if (auto x = extNet()) {
+        if (status == kPromoted || ends) x->clearRoom(ends ? "the room ended for us" : "the room has a new owner");
+        else if (status != kJoined) x->dropParticipant(target);
+    }
     const uint64_t now = GetTickCount64();
     // A new host: the old one's slots are not the room's any more (room_view.h promoted). Its list is followed from
     // scratch, the one that may have come before this PROMOTED included.
@@ -768,7 +808,7 @@ void resetRoomFeed() {
 
 // The game is in room `lobbyId` with `members` (EOS ids; it is listed among them).
 void enterView(const std::string& lobbyId, const std::string& self, const std::vector<std::string>& members) {
-    invalidateExtensionTransport();
+    extClear("entered another room");
     resetRoomFeed();
     std::lock_guard<std::mutex> lock(g.viewMutex);
     g.view.reset(self, members);
@@ -783,7 +823,7 @@ void enterView(const std::string& lobbyId, const std::string& self, const std::v
 void leaveView() {
     resetRoomFeed();
     std::lock_guard<std::mutex> lock(g.viewMutex);
-    invalidateExtensionTransport();
+    extClear("left the room");
     g.view.clear();
     g.inherited.clear();
     g.viewRoom.clear();
@@ -1236,7 +1276,7 @@ void stopAutoJoinLocked(const char* why) {
 }
 
 void leftLobby(const char* why) {
-    invalidateExtensionTransport();
+    extClear(why);
     if (g.marker.inLobby()) logf("LOBBY %s", why);
     g.stateTypes.forget();  // the next room's players and missions teach their own
     // Datagrams put together, copies remembered and fragments waiting belong to the room just left.
@@ -1476,6 +1516,7 @@ void startAutoJoinAttemptLocked(uint64_t now) {
     std::string local = idString(me);
     if (!local.empty()) net->setLocalUser(local);
     std::shared_ptr<DirectNet> old = std::move(a.net);
+    attachExt(*net);
     a.net = net;
     g.net.store(net);
     if (old) retire(std::move(old));
@@ -2506,6 +2547,7 @@ bool startVirtualAttemptLocked(uint64_t now) {
     }
     net->setLocalUser(idString(v.user));
     dropVirtualNetLocked();
+    attachExt(*net);
     v.net = net;
     g.net.store(net);
     v.attemptMs = now;
@@ -2706,15 +2748,136 @@ void virtualRoomTick(uint64_t now) {
     leftLobby(why);
 }
 
-// The AF game-thread registry names the actual players of this world. Lobby-only
-// joins/leaves do not change its quorum. Every participant must still be in our
-// current room, advertise this profile, and have an authenticated DirectNet route.
-// Virtual/overflow rooms intentionally stay unavailable in v1: their compatibility
-// profile cannot be independently read from a current EOS member attribute.
+void extKicked(const EOS_Lobby_LobbyIdCallbackInfo* i) {
+    if (g.api.isComplete && !g.api.isComplete(i->ResultCode)) return;
+    if (i->ResultCode != EOS_Success)
+        logf("EXT removing a member from the room failed (%s)", resultName(i->ResultCode));
+}
+
+// A host running All Forces: `member` goes, through our own kick (a direct-only member too); asked again every
+// kExtRefuseRetryMs while it is still listed (a kick EOS refused, or one lost on the way).
+void extRefuse(const std::string& member, const char* why) {
+    ExtGlue& x = extGlue();
+    const uint64_t now = GetTickCount64();
+    const auto [it, first] = x.refused.emplace(member, now);
+    if (!first && now - it->second < kExtRefuseRetryMs) return;
+    it->second = now;
+    EOS_HLobby lobby = nullptr;
+    std::string room;
+    {
+        std::lock_guard<std::mutex> lock(g.roomMutex);
+        lobby = g.roomLobby;
+        room = g.roomId;
+    }
+    EOS_ProductUserId me = g.lobbyUser.load();
+    EOS_ProductUserId target = idHandle(member);
+    if (first)
+        logf("EXT REFUSED %s: %s. This room requires %s", shortId(member).c_str(), why, LobbyMarker::kExtensionRequired);
+    else
+        logf("EXT REFUSED %s is still in the room: removing it again", shortId(member).c_str());
+    if (!lobby || room.empty() || !me || !target) return;
+    EOS_Lobby_KickMemberOptions o{1, room.c_str(), me, target};
+    hookKickMember(lobby, &o, nullptr, reinterpret_cast<void*>(&extKicked));
+}
+
+// The EOS side of the extension sessions, on the EOS tick: what they queued goes out, what came on kExtSocket
+// (that the game's own receive did not take first) goes in, and every room member may send to us on it.
+void extEosTick(ext::ExtNet& net, ext::EosQueue& eos) {
+    EOS_ProductUserId local = g.lobbyUser.load();
+    EOS_HP2P p2p = local && g.api.send && g.api.receive ? roomFeedP2P() : nullptr;
+    eos.setAvailable(p2p != nullptr);
+    std::vector<ext::EosQueue::Packet> out = eos.drain();
+    if (!p2p) return;
+    EOS_P2P_SocketId socket{1, {}};
+    strncpy_s(socket.SocketName, kExtSocket, _TRUNCATE);
+    for (const auto& packet : out) {
+        EOS_ProductUserId remote = idHandle(packet.peer);
+        if (!remote) continue;
+        EOS_P2P_SendPacketOptions o{};
+        o.ApiVersion = 3;
+        o.LocalUserId = local;
+        o.RemoteUserId = remote;
+        o.SocketId = &socket;
+        o.Channel = kExtChannel;
+        o.DataLengthBytes = static_cast<uint32_t>(packet.data.size());
+        o.Data = packet.data.data();
+        o.Reliability = EOS_PR_UnreliableUnordered;
+        o.bAllowDelayedDelivery = 1;
+        if (const EOS_EResult r = g.api.send(p2p, &o); r != EOS_Success)
+            logRateLimited("ext-eos-send", 10000, "EXT a packet to %s over EOS was refused: %s",
+                           shortId(packet.peer).c_str(), resultName(r));
+    }
+    EOS_P2P_ReceivePacketOptions o{};
+    o.ApiVersion = 2;
+    o.LocalUserId = local;
+    o.MaxDataSizeBytes = kMaxPayload;
+    o.RequestedChannel = &kExtChannel;
+    std::vector<uint8_t> buf(kMaxPayload);
+    for (int i = 0; i < 1024; ++i) {
+        EOS_ProductUserId peer = nullptr;
+        EOS_P2P_SocketId from{};
+        uint8_t channel = 0;
+        uint32_t n = 0;
+        if (g.api.receive(p2p, &o, &peer, &from, &channel, buf.data(), &n) != EOS_Success) break;
+        if (strncmp(from.SocketName, kExtSocket, sizeof(from.SocketName)) != 0) continue;
+        net.onDatagram(ext::Via::Eos, idString(peer), buf.data(), n);
+    }
+    // Every member of the room may send to us on kExtSocket (EOS holds a peer's packets until accepted).
+    if (!g.api.accept) return;
+    ExtGlue& x = extGlue();
+    bool known = false;
+    for (const std::string& member : g.marker.members(&known)) {
+        if (member == idString(local) || x.accepted.count(member)) continue;
+        EOS_ProductUserId remote = idHandle(member);
+        if (!remote) continue;
+        EOS_P2P_PeerConnectionOptions co{1, local, remote, &socket};
+        if (g.api.accept(p2p, &co) == EOS_Success) x.accepted.insert(member);
+    }
+}
+
+// The room's facts for the extension sessions (publishExtensionRoom), and a host's admission: a host running All
+// Forces removes a member that publishes another extension profile, publishes none within kExtProfileGraceMs, or has
+// no extension session (over EOS or the direct link) within ExtNet's admit timeout while it is a world participant.
 void extensionRoomTick() {
+    std::shared_ptr<ext::ExtNet> net = extNet();
+    ExtGlue& x = extGlue();
+    if (!net || !x.eos) return;
+    net->setLocalUser(idString(g.lobbyUser.load()));
     const bool parked = entryParked();
-    std::lock_guard<std::mutex> lock(g.viewMutex);
-    publishExtensionRoom(g.net.load(), g.marker, g.view, g.viewRoom, parked);
+    std::map<std::string, LobbyMarker::ExtensionProfile> profiles;
+    std::string room;
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(g.viewMutex);
+        publishExtensionRoom(*net, g.marker, g.view, g.viewRoom, parked, &profiles);
+        room = g.viewRoom;
+        active = g.view.active() && !g.view.awaitingHost() && !parked;
+    }
+    if (room != x.room) {
+        x.room = room;
+        x.accepted.clear();
+        x.unknownSince.clear();
+        x.refused.clear();
+    }
+    extEosTick(*net, **x.eos);
+    if (!active || room.empty() || !g.marker.isOwner() || profiles.empty()) {
+        x.unknownSince.clear();
+        return;
+    }
+    const uint64_t now = GetTickCount64();
+    for (auto it = x.unknownSince.begin(); it != x.unknownSince.end();)
+        it = profiles.count(it->first) ? std::next(it) : x.unknownSince.erase(it);
+    for (const auto& [member, profile] : profiles) {
+        if (profile == LobbyMarker::ExtensionProfile::Compatible) {
+            x.unknownSince.erase(member);
+        } else if (profile == LobbyMarker::ExtensionProfile::Incompatible) {
+            extRefuse(member, "it runs another extension profile (another EDF6Coop or All Forces version, or none)");
+        } else if (now - x.unknownSince.emplace(member, now).first->second >= kExtProfileGraceMs) {
+            extRefuse(member, "it published no extension profile (no EDF6Coop of this version)");
+        }
+    }
+    for (const std::string& member : net->unreachable())
+        extRefuse(member, "no extension session with it over EOS or the direct link");
 }
 
 // Runs after every EOS_Platform_Tick, i.e. where EOS itself would deliver callbacks to the game.
@@ -2960,7 +3123,6 @@ EOS_EResult hookSendPacket(EOS_HP2P h, const EOS_P2P_SendPacketOptions* o) {
 // delivered is dropped. True when the game gets it as it is.
 bool takeArrival(const std::string& src, const std::string& socket, uint8_t channel, const uint8_t* data, uint32_t size,
                  bool mayBeCopy) {
-    if (socket == DirectNet::kExtensionSocket || channel == DirectNet::kExtensionChannel) return false;
     uint64_t acked = 0;
     if (channel == kFragmentChannel && parseFragmentAck(data, size, acked)) {
         std::lock_guard<std::mutex> lock(g.bulkMutex);
@@ -3080,6 +3242,10 @@ EOS_EResult hookReceivePacket(EOS_HP2P h, const EOS_P2P_ReceivePacketOptions* o,
         const std::string socket =
             outSocket ? std::string(outSocket->SocketName, strnlen(outSocket->SocketName, sizeof(outSocket->SocketName)))
                       : std::string();
+        if (socket == kExtSocket) {  // the extension sessions' (on any channel: never the game's)
+            if (auto x = extNet()) x->onDatagram(ext::Via::Eos, src, static_cast<const uint8_t*>(outData), *outBytes);
+            continue;
+        }
         if (takeIdentityProof(src, outChannel ? *outChannel : 0, static_cast<const uint8_t*>(outData), *outBytes)) continue;
         if (takeRoomFeed(src, outChannel ? *outChannel : 0, static_cast<const uint8_t*>(outData), *outBytes)) continue;
         if (takeArrival(src, socket, outChannel ? *outChannel : 0, static_cast<const uint8_t*>(outData), *outBytes, false))
@@ -3493,6 +3659,41 @@ bool hook(HMODULE game, const char* name, T replacement, T& original) {
 
 void eosHooksShutdown() { g_shutdown = true; shutdownExtensionTransport(); }
 
+namespace {
+// The direct link the game uses now (g.net), as a carrier of the extension sessions.
+class DirectExtCarrier final : public ext::Carrier {
+public:
+    bool usable(const std::string& peer) override {
+        std::shared_ptr<DirectNet> net = g.net.load();
+        return net && net->extRoute(peer, kExtDirectFreshMs);
+    }
+    bool send(const std::string& peer, const uint8_t* data, size_t size) override {
+        std::shared_ptr<DirectNet> net = g.net.load();
+        return net && net->sendExt(peer, data, size);
+    }
+};
+
+// Every direct link we open hands the extension sessions what arrives for them.
+void attachExt(DirectNet& net) {
+    net.setExtSink([](const std::string& src, const uint8_t* data, size_t size) {
+        if (auto x = extNet()) x->onDatagram(ext::Via::Direct, src, data, size);
+    });
+}
+
+void startExtNet() {
+    ExtGlue& x = extGlue();
+    if (x.net) return;
+    x.net = new std::shared_ptr<ext::ExtNet>(std::make_shared<ext::ExtNet>());
+    x.eos = new std::shared_ptr<ext::EosQueue>(std::make_shared<ext::EosQueue>());
+    (*x.net)->setCarrier(ext::Via::Eos, *x.eos);
+    (*x.net)->setCarrier(ext::Via::Direct, std::make_shared<DirectExtCarrier>());
+    (*x.net)->start();
+    ext::bindExtNet(*x.net);
+    logf("EXT extension sessions (ABI v%u) on: over EOS socket %s, and the direct link while one is up",
+         EDF6COOP_EXTENSION_VERSION, kExtSocket);
+}
+}  // namespace
+
 bool installVirtualRoomHooks(HMODULE game) {
     const Api& a = g.api;
     // Needs the direct link (a Mode=host/join transport, or AutoJoin: the virtual room dials a link of its own), the
@@ -3633,7 +3834,10 @@ bool installEosHooks(HMODULE game, HMODULE eos, const Config& config, DirectNet*
     // owns `net` and never frees it once the hooks are in: the shared pointers do not own it.
     std::shared_ptr<DirectNet> base = ok && net ? std::shared_ptr<DirectNet>(net, [](DirectNet*) {}) : nullptr;
     g.lobbyTracked = g.markerReady && lobby && leave && destroy;
+    // The extension sessions run wherever the EOS tick does (their base carrier), whatever [DirectNet] Mode says.
+    if (g.ticking && g.markerReady) startExtNet();
     if (base && g.lobbyTracked) base->setActive(false);  // opened on entering a room
+    if (base) attachExt(*base);
     g.baseNet.store(base);
     g.net.store(base);
     // The lobby hooks are already in: a room entered meanwhile found no transport to open.

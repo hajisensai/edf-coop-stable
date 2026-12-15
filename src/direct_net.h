@@ -124,7 +124,6 @@ struct SendReport {
 struct WireTraffic {
     uint64_t out = 0;
     uint64_t in = 0;
-    uint64_t packetsOut = 0;  // datagrams handed to the socket (each also costs a UDP/IP header)
     uint64_t relayed = 0;  // host: game data forwarded from one client to another
     // Game data bytes we sent, by path: over a link to the member itself (a joiner's to the host included),
     // and through the host for another member.
@@ -132,6 +131,7 @@ struct WireTraffic {
     uint64_t viaRelay = 0;
     uint64_t stateShed = 0;  // state datagrams dropped for the path's budget (count)
     uint64_t relayShed = 0;  // host: state datagrams of others not relayed for the relay budget (count)
+    uint64_t packetsOut = 0;  // datagrams handed to the socket (each also costs a UDP/IP header)
 };
 
 struct Delivered {

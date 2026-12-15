@@ -641,13 +641,16 @@ const char* joinHeldBack(const std::string& target) {
 // --- The extension sessions (ext_net.h): All Forces' messages, over EOS and, when one is up, the direct link ---
 
 // Their EOS carrier: our own P2P socket and channel, unreliable (the sessions repair and order themselves). The game
-// never reads them (hookReceivePacket takes them first).
+// never reads them (hookReceivePacket takes everything on kExtSocket first, on any channel). Our own receive asks for
+// kExtChannel only and drops what comes on it from another socket (no use of ours or the game's sends there).
 constexpr const char* kExtSocket = "EDF6CoopX3";
 constexpr uint8_t kExtChannel = 0xAE;
 // The direct link carries them while it was heard from within this.
 constexpr uint64_t kExtDirectFreshMs = 3000;
 // A host running All Forces removes a member that published no extension profile within this of being seen.
 constexpr uint64_t kExtProfileGraceMs = 30000;
+// A removal that did not take (the member is still listed) is asked for again after this.
+constexpr uint64_t kExtRefuseRetryMs = 5000;
 
 struct ExtGlue {
     // Never freed: the worker would be joined at unload, under the loader lock.
@@ -657,7 +660,7 @@ struct ExtGlue {
     std::string room;                         // what accepted/unknownSince/refused belong to
     std::set<std::string> accepted;           // members whose connection on kExtSocket we accepted
     std::map<std::string, uint64_t> unknownSince;  // host: members seen without a profile, since
-    std::set<std::string> refused;            // host: members removed for the extension
+    std::map<std::string, uint64_t> refused;  // host: members removed for the extension, when last asked
 };
 ExtGlue& extGlue() {
     static ExtGlue* glue = new ExtGlue();
@@ -2751,10 +2754,14 @@ void extKicked(const EOS_Lobby_LobbyIdCallbackInfo* i) {
         logf("EXT removing a member from the room failed (%s)", resultName(i->ResultCode));
 }
 
-// A host running All Forces: `member` goes (once per room), through our own kick (a direct-only member too).
+// A host running All Forces: `member` goes, through our own kick (a direct-only member too); asked again every
+// kExtRefuseRetryMs while it is still listed (a kick EOS refused, or one lost on the way).
 void extRefuse(const std::string& member, const char* why) {
     ExtGlue& x = extGlue();
-    if (!x.refused.insert(member).second) return;
+    const uint64_t now = GetTickCount64();
+    const auto [it, first] = x.refused.emplace(member, now);
+    if (!first && now - it->second < kExtRefuseRetryMs) return;
+    it->second = now;
     EOS_HLobby lobby = nullptr;
     std::string room;
     {
@@ -2764,7 +2771,10 @@ void extRefuse(const std::string& member, const char* why) {
     }
     EOS_ProductUserId me = g.lobbyUser.load();
     EOS_ProductUserId target = idHandle(member);
-    logf("EXT REFUSED %s: %s. This room requires %s", shortId(member).c_str(), why, LobbyMarker::kExtensionRequired);
+    if (first)
+        logf("EXT REFUSED %s: %s. This room requires %s", shortId(member).c_str(), why, LobbyMarker::kExtensionRequired);
+    else
+        logf("EXT REFUSED %s is still in the room: removing it again", shortId(member).c_str());
     if (!lobby || room.empty() || !me || !target) return;
     EOS_Lobby_KickMemberOptions o{1, room.c_str(), me, target};
     hookKickMember(lobby, &o, nullptr, reinterpret_cast<void*>(&extKicked));

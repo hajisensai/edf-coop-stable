@@ -1268,7 +1268,7 @@ int WorldAdmission(Machine& machine, bool host) {
 }
 
 // Extension ABI v3 with no configuration (DirectNet Mode=off, as every installation starts): All Forces' world is
-// the room's two members; each side finds its peer READY over the game's own EOS P2P (path EOS), sends 64 reliable
+// the room's two members, at a different world epoch on each machine; each side finds its peer READY over the game's own EOS P2P (path EOS), sends 64 reliable
 // messages over the 8 lanes plus one broadcast and one state, and receives the other side's, each lane in order.
 // The game's P2P receive runs every frame as it does in the game (PollP2P): extension packets must not be lost to it.
 int ExtZero(Machine& machine, bool host) {
@@ -1286,7 +1286,9 @@ int ExtZero(Machine& machine, bool host) {
         Result("ext", "no AF test profile or no extension ABI v3");
         return 1;
     }
-    setParticipants(9, ids.c_str());
+    // All Forces counts its worlds per process: the two machines' epochs differ (9 and 4), as two players' do when
+    // they played a different number of missions before this room.
+    setParticipants(host ? 9 : 4, ids.c_str());
     EDF6CoopRoomStatus status{};
     EDF6CoopPeerStatus peer{};
     const ULONGLONG started = GetTickCount64();

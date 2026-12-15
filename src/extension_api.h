@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 // EDF6Coop extension transport, ABI version 3 (EDF6Coop 2.11.0, extension wire protocol 3, direct-link protocol 9).
@@ -11,7 +12,8 @@
 //     the room's host is up, over that instead; switching between the two never changes a generation.
 //   - Per peer. Readiness, generation and inbox belong to each peer. A peer's trouble (timeout, restart, stall) ends
 //     that peer's generation only, and is reported as an event naming it. The room as a whole only changes when the
-//     participant list, the host, the room or the world changes (rosterVersion).
+//     participant list, the host, the room or this machine's world changes (rosterVersion). World epochs are each
+//     machine's own (All Forces numbers its worlds per process) and are never compared between machines.
 //   - Lanes. Reliable messages are ordered per (sender, lane); EDF6COOP_EXTENSION_LANES independent lanes, so a lost
 //     message on one lane never holds back another lane.
 //   - Messages to one destination are coalesced into one datagram (flush at the end of a frame, or by Coop's worker
@@ -86,7 +88,7 @@ typedef struct EDF6CoopPeerStatus {
 #define EDF6COOP_PEER_REASON_TIMEOUT 2u      // nothing heard for the liveness timeout (20 s)
 #define EDF6COOP_PEER_REASON_RESTARTED 3u    // the peer began a new session (its process or its side reset)
 #define EDF6COOP_PEER_REASON_STALLED 4u      // a reliable message went unacknowledged for 20 s while the peer was heard
-#define EDF6COOP_PEER_REASON_OVERFLOW 5u     // host: the peer's relay backlog passed the hard ceiling
+#define EDF6COOP_PEER_REASON_OVERFLOW 5u     // reserved, never reported: a relay backlog holds the senders back
 #define EDF6COOP_PEER_REASON_HOST_LOST 6u    // joiner: the session with the host ended, so every relayed peer did
 #define EDF6COOP_PEER_REASON_ROOM 7u         // room, host or world changed
 typedef struct EDF6CoopPeerEvent {
@@ -152,6 +154,32 @@ typedef struct EDF6CoopExtensionApi {
 } EDF6CoopExtensionApi;
 typedef uint32_t (EDF6COOP_CALL *EDF6CoopGetExtensionApiFn)(
     uint32_t version, uint32_t outSize, EDF6CoopExtensionApi* out);
+
+// The layout is the ABI (Windows x64): a change to any of these is a new EDF6COOP_EXTENSION_VERSION.
+#if defined(_WIN64)
+#if defined(__cplusplus)
+#define EDF6COOP_ABI_ASSERT(c, m) static_assert(c, m)
+#else
+#define EDF6COOP_ABI_ASSERT(c, m) _Static_assert(c, m)
+#endif
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopPeer) == 65, "EDF6CoopPeer");
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopRoomStatus) == 168 && offsetof(EDF6CoopRoomStatus, rosterVersion) == 16 &&
+                        offsetof(EDF6CoopRoomStatus, worldEpoch) == 24 && offsetof(EDF6CoopRoomStatus, local) == 32 &&
+                        offsetof(EDF6CoopRoomStatus, host) == 97, "EDF6CoopRoomStatus");
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopPeerStatus) == 104 && offsetof(EDF6CoopPeerStatus, generation) == 8 &&
+                        offsetof(EDF6CoopPeerStatus, path) == 16 && offsetof(EDF6CoopPeerStatus, pendingMessages) == 28 &&
+                        offsetof(EDF6CoopPeerStatus, id) == 32, "EDF6CoopPeerStatus");
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopPeerEvent) == 88 && offsetof(EDF6CoopPeerEvent, generation) == 8 &&
+                        offsetof(EDF6CoopPeerEvent, id) == 16, "EDF6CoopPeerEvent");
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopExtensionMessage) == 32 && offsetof(EDF6CoopExtensionMessage, lane) == 20 &&
+                        offsetof(EDF6CoopExtensionMessage, generation) == 24, "EDF6CoopExtensionMessage");
+EDF6COOP_ABI_ASSERT(sizeof(EDF6CoopExtensionApi) == 72 && offsetof(EDF6CoopExtensionApi, room) == 8 &&
+                        offsetof(EDF6CoopExtensionApi, peer) == 16 && offsetof(EDF6CoopExtensionApi, send) == 24 &&
+                        offsetof(EDF6CoopExtensionApi, broadcast) == 32 && offsetof(EDF6CoopExtensionApi, sendState) == 40 &&
+                        offsetof(EDF6CoopExtensionApi, poll) == 48 && offsetof(EDF6CoopExtensionApi, pollEvents) == 56 &&
+                        offsetof(EDF6CoopExtensionApi, flush) == 64, "EDF6CoopExtensionApi");
+#undef EDF6COOP_ABI_ASSERT
+#endif
 
 // AF -> Coop, in-process only. The producer snapshots actual current-world player
 // PUIDs atomically. Lobby users alone are not participants. ready is 0 while the

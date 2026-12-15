@@ -17,6 +17,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include "loopback_guard.h"
 
@@ -86,6 +87,12 @@ public:
         if (on) oneWay_.insert({from, to});
         else oneWay_.erase({from, to});
     }
+    // One direction of one carrier only (UDP that leaves one side but not the other): usable() still says yes.
+    void cutOneWayVia(Via via, const std::string& from, const std::string& to, bool on) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (on) oneWayVia_.insert(std::make_tuple(via, from, to));
+        else oneWayVia_.erase(std::make_tuple(via, from, to));
+    }
     bool usable(Via via, const std::string& self, const std::string& peer) {
         std::lock_guard<std::mutex> lock(mu_);
         return nodes_.count(peer) && !down_.count(std::make_tuple(via, std::min(self, peer), std::max(self, peer)));
@@ -96,7 +103,9 @@ public:
             return false;
         ++packets_[{self, peer}];
         bytes_[{self, peer}] += size;
-        if (cut_.count({std::min(self, peer), std::max(self, peer)}) || oneWay_.count({self, peer})) return true;
+        if (cut_.count({std::min(self, peer), std::max(self, peer)}) || oneWay_.count({self, peer}) ||
+            oneWayVia_.count(std::make_tuple(via, self, peer)))
+            return true;
         queue_.emplace(nowUs() + delayUs_, Packet{via, self, peer, std::vector<uint8_t>(data, data + size)});
         cv_.notify_all();
         return true;
@@ -149,6 +158,7 @@ private:
     std::map<std::string, ExtNet*> nodes_;
     std::set<std::tuple<Via, std::string, std::string>> down_;
     std::set<std::pair<std::string, std::string>> cut_, oneWay_;
+    std::set<std::tuple<Via, std::string, std::string>> oneWayVia_;
     std::map<std::pair<std::string, std::string>, uint64_t> packets_, bytes_;
     bool delivering_ = false;
     bool stop_ = false;
@@ -553,17 +563,33 @@ void backpressure() {
         return newest == 999;
     });
     CHECK(newest == 999);
-    // Relayed traffic a joiner does not take: only that joiner's session starts again.
-    fabric.cutOneWay(H, B, true);
-    for (uint32_t i = 0; i < 300; ++i) a.send(B, 1, bytesOf(i));
-    CHECK(waitFor([&] { return !h.ready(B); }));
-    auto he = h.events();
-    CHECK(!he.empty() && he[0].reason == EDF6COOP_PEER_REASON_OVERFLOW && B == he[0].id.id);
-    CHECK(h.gen(A) == gA && h.ready(A));
-    fabric.cutOneWay(H, B, false);
-    CHECK(waitFor([&] { return allReady({&h, &a, &b}); }));
+    // Relayed traffic a joiner does not take: the sender is held back (WOULD_BLOCK), nobody's session ends -
+    // neither the slow receiver's (its backlog at the host is the sender's to carry) nor the sender's.
+    const uint64_t aB = a.gen(B), bA = b.gen(A);
+    uint32_t relayAccepted = 0, relayBlocked = 0;
+    const ULONGLONG until = GetTickCount64() + 3000;
+    while (GetTickCount64() < until && !relayBlocked) {
+        const uint32_t r = a.send(B, 1, bytesOf(relayAccepted), 1000);
+        if (r == EDF6COOP_EXTENSION_SEND_ACCEPTED) ++relayAccepted;
+        else if (r == EDF6COOP_EXTENSION_SEND_WOULD_BLOCK) ++relayBlocked;
+        else sleepMs(1);
+    }
+    CHECK(relayBlocked > 0);
+    sleepMs(500);
+    CHECK(h.events().empty() && a.events().empty() && b.events().empty());
+    CHECK(h.gen(A) == gA && h.gen(B) == gB && a.gen(B) == aB && b.gen(A) == bA);
+    std::vector<Got> relayed;
+    waitFor([&] {
+        for (auto& g : b.poll()) relayed.push_back(std::move(g));
+        return relayed.size() >= relayAccepted;
+    }, 10000);
+    bool relayOrdered = relayed.size() == relayAccepted;
+    for (size_t i = 0; relayOrdered && i < relayed.size(); ++i)
+        relayOrdered = valueOf(relayed[i].data) == i && relayed[i].peer == A;
+    CHECK(relayOrdered);
     printf("NUMBERS backpressure: %u accepted / %u WOULD_BLOCK to a peer that reads nothing; state %u sent / %u "
-           "dropped (reported)\n", accepted, blocked, sent, dropped);
+           "dropped (reported); relayed: %u accepted, then WOULD_BLOCK at the sender, no session ended\n", accepted,
+           blocked, sent, dropped, relayAccepted);
 }
 
 // --- 8. a member that restarts its session: only its generation changes ---
@@ -587,7 +613,7 @@ void restartedMember() {
     printf("restarted member: new generation for it alone\n");
 }
 
-// --- 9. admission: a participant with no session is reported after the admit timeout ---
+// --- 9. admission: a participant that sends nothing (still loading) is not counted; not eligible: no session ---
 void admission() {
     Fabric fabric(0);
     dn::ext::Options o;
@@ -596,7 +622,9 @@ void admission() {
     // B is a participant and eligible, but never answers.
     for (Node* n : {&h, &a}) n->net->setRoom("room-1", H, {H, A, B}, {H, A, B}, 1);
     CHECK(waitFor([&] { return allReady({&h, &a}); }));
-    CHECK(waitFor([&] { auto u = h.net->unreachable(); return u.size() == 1 && u[0] == B; }));
+    // B sends nothing (a member still loading its world): not counted against it (admitheard covers the rest).
+    sleepMs(900);
+    CHECK(h.net->unreachable().empty());
     CHECK(a.net->unreachable().empty());  // only the host decides
     CHECK(!h.ready(B) && h.ready(A));
     // Not eligible (no profile): no session, UNAVAILABLE, never holding the others back.
@@ -729,6 +757,108 @@ void realDirectLink() {
 }
 }  // namespace
 
+// --- 12. world epochs are each machine's own (All Forces counts its worlds per process): never compared ---
+void localWorldEpochs() {
+    Fabric fabric(1000);
+    Node h(H, fabric), a(A, fabric), b(B, fabric);
+    const std::vector<std::string> ids = {H, A, B};
+    h.net->setRoom("room-1", H, ids, ids, 5);
+    a.net->setRoom("room-1", H, ids, ids, 9);
+    b.net->setRoom("room-1", H, ids, ids, 2);
+    CHECK(waitFor([&] { return allReady({&h, &a, &b}); }));
+    CHECK(a.room().worldEpoch == 9 && h.room().worldEpoch == 5);
+    h.events(); a.events(); b.events();
+    const uint64_t hB = h.gen(B), bH = b.gen(H), hA = h.gen(A);
+    // A enters its next world: A's sessions start again, nobody else's.
+    a.net->setRoom("room-1", H, ids, ids, 10);
+    CHECK(waitFor([&] { return allReady({&h, &a, &b}) && h.gen(A) != hA; }));
+    CHECK(h.gen(B) == hB && b.gen(H) == bH);
+    CHECK(a.send(B, 0, bytesOf(3)) == EDF6COOP_EXTENSION_SEND_ACCEPTED && collect(b, 1).size() == 1);
+    printf("world epochs: 5 / 9 / 2 on three machines, ready; one machine's next world restarts its sessions alone\n");
+}
+
+// --- 13. admission counts from the first packet heard: a member still loading (silent) is never refused ---
+void admissionFromFirstPacket() {
+    Fabric fabric(0);
+    dn::ext::Options o;
+    o.admitTimeoutMs = 300;
+    o.peerTimeoutMs = 300;
+    Node h(H, fabric, o), a(A, fabric, o);
+    for (Node* n : {&h, &a}) n->net->setRoom("room-1", H, {H, A, B}, {H, A, B}, 1);
+    CHECK(waitFor([&] { return allReady({&h, &a}); }));
+    sleepMs(1000);  // B loads its world: not a packet from it in three admission times
+    CHECK(h.net->unreachable().empty());
+    {
+        // B speaks, but nothing reaches it from the host: heard, never established - refused after the time.
+        fabric.cutOneWay(H, B, true);
+        Node b(B, fabric, o);
+        b.net->setRoom("room-1", H, {H, A, B}, {H, A, B}, 1);
+        CHECK(waitFor([&] { auto u = h.net->unreachable(); return u.size() == 1 && u[0] == B; }));
+        fabric.cutOneWay(H, B, false);
+        CHECK(waitFor([&] { return h.ready(B); }) && h.net->unreachable().empty());
+        // It goes silent (TIMEOUT): its session waits for it again without counting until it is heard.
+        fabric.cut(H, B, true);
+        CHECK(waitFor([&] { return !h.ready(B); }));
+        sleepMs(700);
+        CHECK(h.net->unreachable().empty());
+        fabric.cut(H, B, false);
+    }
+    CHECK(h.ready(A));
+    printf("admission: a silent (loading) member is not counted; heard but never established: refused\n");
+}
+
+// --- 14. a receiver whose application does not read is backpressure, not a fault (no STALLED) ---
+void busyReceiverIsNotStalled() {
+    Fabric fabric(1000);
+    dn::ext::Options o;
+    o.inboxMessages = 16;
+    o.stallTimeoutMs = 800;
+    Node h(H, fabric, o), a(A, fabric, o);
+    enterRoom({&h, &a}, H);
+    CHECK(waitFor([&] { return allReady({&h, &a}); }));
+    h.events(); a.events();
+    const uint64_t g = h.gen(A);
+    uint32_t accepted = 0;
+    for (uint32_t i = 0; i < 100; ++i)
+        if (h.send(A, 0, bytesOf(i), 64) == EDF6COOP_EXTENSION_SEND_ACCEPTED) ++accepted;
+    sleepMs(3000);  // more than three stall times with A's inbox full
+    CHECK(h.events().empty() && h.gen(A) == g);
+    auto got = collect(a, accepted, 8000);
+    CHECK(got.size() == accepted && accepted > 16);
+    CHECK(h.events().empty() && h.gen(A) == g);  // nor once it reads again
+    if (got.size() != accepted) {
+        const auto hs = h.net->stats(), as = a.net->stats();
+        printf("busy: got %zu of %u; H pending %u retx %llu out %llu; A in %llu out %llu\n", got.size(), accepted,
+               h.status(A).pendingMessages, (unsigned long long)hs.retransmits, (unsigned long long)hs.packetsOut,
+               (unsigned long long)as.packetsIn, (unsigned long long)as.packetsOut);
+    }
+    printf("busy receiver: %u accepted, inbox of 16 full for 3 s (stall time 0.8 s): no session ended\n", accepted);
+}
+
+// --- 15. a direct link that carries one way only: the path falls back to EOS, nothing is lost ---
+void oneWayDirect() {
+    Fabric fabric(1000);
+    dn::ext::Options o;
+    o.stallTimeoutMs = 3000;
+    Node h(H, fabric, o, true), a(A, fabric, o, true);
+    fabric.cutOneWayVia(Via::Direct, H, A, true);  // H's UDP never reaches A; A's reaches H
+    enterRoom({&h, &a}, H);
+    CHECK(waitFor([&] { return allReady({&h, &a}); }));
+    h.events(); a.events();
+    const uint64_t g = h.gen(A);
+    for (uint32_t i = 0; i < 50; ++i) CHECK(h.send(A, 0, bytesOf(i)) == EDF6COOP_EXTENSION_SEND_ACCEPTED);
+    auto got = collect(a, 50, 3000);
+    CHECK(got.size() == 50);
+    CHECK(h.status(A).path == EDF6COOP_PATH_EOS);
+    sleepMs(4000);
+    CHECK(h.events().empty() && h.gen(A) == g);
+    // Both ways again: the direct link takes over.
+    fabric.cutOneWayVia(Via::Direct, H, A, false);
+    CHECK(waitFor([&] { return h.status(A).path == EDF6COOP_PATH_DIRECT; }, 8000));
+    CHECK(h.gen(A) == g);
+    printf("one-way direct link: H->A over EOS while A->H UDP works; direct again once both ways work\n");
+}
+
 int main(int argc, char** argv) {
     testguard::LoopbackGuard loopbackGuard;  // every UDP socket of this test on loopback (loopback_guard.h)
     const std::string only = argc > 1 ? argv[1] : "";
@@ -737,6 +867,8 @@ int main(int argc, char** argv) {
         {"stall", tenSecondStall},         {"lanes", lanesWithoutHeadOfLine},       {"coalesce", coalescing},
         {"backpressure", backpressure},    {"restart", restartedMember},            {"admission", admission},
         {"abi", abi},                      {"udp", realDirectLink},
+        {"epochs", localWorldEpochs},      {"admitheard", admissionFromFirstPacket},
+        {"busy", busyReceiverIsNotStalled}, {"oneway", oneWayDirect},
     };
     for (const auto& [name, fn] : cases) {
         if (!only.empty() && only != name) continue;

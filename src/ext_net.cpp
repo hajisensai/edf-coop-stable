@@ -20,6 +20,10 @@ constexpr size_t kMaxAckRanges = 16;
 constexpr uint32_t kMaxHeld = 4096;  // per lane, above the next expected
 enum Control : uint8_t { kIntro = 1, kGone = 2 };
 constexpr uint8_t kFlagBroadcast = 1;
+constexpr uint8_t kAckBusy = 0x80;         // ACK lane byte: the receiver refuses this lane's next frame (backpressure)
+constexpr uint8_t kPingHeardDirect = 1;    // PING flag: your direct packets reached me within kDirectProofUs
+constexpr uint64_t kDirectProofUs = 3000000;
+constexpr uint64_t kBusyGraceUs = 5000000;  // a lane said busy this recently: its backlog is backpressure, not a stall
 
 struct Writer {
     std::vector<uint8_t>& b;
@@ -242,7 +246,6 @@ void ExtNet::createSession(const std::string& peer, uint64_t now) {
         auto slot = slots_.find(peer);
         if (slot == slots_.end()) slot = slots_.emplace(peer, nextSlot_++).first;
         s.slot = slot->second;
-        pendingSinceUs_.emplace(peer, now);
     }
     wake_ = true;
     cv_.notify_all();
@@ -275,7 +278,8 @@ void ExtNet::endSession(Session& s, uint32_t reason, bool keepRemote) {
             other.intros.erase(intro);
         }
         s.intros.clear();
-        if (eligible_.count(s.peer)) pendingSinceUs_.emplace(s.peer, nowUs());
+        // Counted again from the next packet heard of it (not from now: a TIMEOUT means it went silent).
+        heardSinceUs_.erase(s.peer);
     } else {
         const uint32_t why = reason == EDF6COOP_PEER_REASON_ROOM ? reason : EDF6COOP_PEER_REASON_HOST_LOST;
         for (auto& [id, p] : peers_) {
@@ -306,7 +310,7 @@ void ExtNet::establish(Session& s, uint64_t now) {
     s.flushAtUs = now;
     if (isHostLocked()) {
         s.epoch = ++epochs_[s.peer];
-        pendingSinceUs_.erase(s.peer);
+        heardSinceUs_.erase(s.peer);
         Peer& p = peers_[s.peer];
         p.id = s.peer;
         p.slot = s.slot;
@@ -330,7 +334,7 @@ void ExtNet::resetAllLocked(uint32_t reason) {
     slots_.clear();
     nextSlot_ = 1;
     epochs_.clear();
-    pendingSinceUs_.clear();
+    heardSinceUs_.clear();
     inbox_.clear();
     inboxBase_ = 0;
     inboxReliable_ = 0;
@@ -384,13 +388,13 @@ void ExtNet::setRoom(const std::string& room, const std::string& host, std::vect
     for (auto it = sessions_.begin(); it != sessions_.end();) {
         if (wanted(it->first)) { ++it; continue; }
         endSession(it->second, EDF6COOP_PEER_REASON_LEFT, false);
-        pendingSinceUs_.erase(it->first);
+        heardSinceUs_.erase(it->first);
         it = sessions_.erase(it);
     }
     for (const auto& id : participants_)
         if (wanted(id) && !sessions_.count(id)) createSession(id, now);
-    for (auto it = pendingSinceUs_.begin(); it != pendingSinceUs_.end();)
-        it = sessions_.count(it->first) ? std::next(it) : pendingSinceUs_.erase(it);
+    for (auto it = heardSinceUs_.begin(); it != heardSinceUs_.end();)
+        it = sessions_.count(it->first) ? std::next(it) : heardSinceUs_.erase(it);
     rebuildPeersLocked();
     if (isHostLocked()) introduceLocked(now);
 }
@@ -415,7 +419,7 @@ void ExtNet::dropParticipant(const std::string& peer) {
     auto it = sessions_.find(peer);
     if (it == sessions_.end()) return;
     endSession(it->second, EDF6COOP_PEER_REASON_LEFT, false);
-    pendingSinceUs_.erase(peer);
+    heardSinceUs_.erase(peer);
     sessions_.erase(it);
 }
 
@@ -434,7 +438,9 @@ void ExtNet::onDatagram(Via via, const std::string& src, const uint8_t* data, si
     stats_.bytesIn += size;
     Session* s = sessionFor(src);
     if (!s || !srcSession) return;
-    // A HELLO for this room and world: the only way to name a new session of the peer.
+    // A HELLO for this room: the only way to name a new session of the peer. Not for a world: All Forces numbers its
+    // worlds per process (two machines' epochs differ), so a world is never compared between machines - a side that
+    // enters another world starts all its sessions again (setRoom), which its peers take for a restart.
     bool hello = false;
     {
         Reader f{r.p, r.n};
@@ -442,15 +448,17 @@ void ExtNet::onDatagram(Via via, const std::string& src, const uint8_t* data, si
             const uint8_t type = f.get<uint8_t>();
             if (type != kHello) break;  // HELLO is always first
             const uint32_t proto = f.get<uint32_t>();
-            const uint64_t world = f.get<uint64_t>();
             const uint8_t len = f.get<uint8_t>();
             const uint8_t* room = f.take(len);
-            hello = f.ok && proto == kProtocol && world == worldEpoch_ &&
-                    std::string(reinterpret_cast<const char*>(room), len) == room_;
+            hello = f.ok && proto == kProtocol && std::string(reinterpret_cast<const char*>(room), len) == room_;
             break;
         }
     }
     const uint64_t now = nowUs();
+    // Admission counts from the first packet heard of a session that is not established (a member still loading its
+    // world sends nothing, and is not counted against).
+    if (isHostLocked() && !s->established) heardSinceUs_.emplace(src, now);
+    if (via == Via::Direct) s->heardDirectUs = now;
     if (srcSession < s->remote) return;  // an older session of the peer
     if (srcSession > s->remote) {
         if (!hello) return;
@@ -466,7 +474,6 @@ void ExtNet::onDatagram(Via via, const std::string& src, const uint8_t* data, si
         cv_.notify_all();
     }
     s->lastRecvUs = now;
-    (void)via;
     if (dstSession != s->local) {
         // It does not know our current id yet: our HELLO tells it.
         if (!s->established) {
@@ -487,15 +494,18 @@ void ExtNet::onFrames(Session& s, const uint8_t* p, size_t n, uint64_t now) {
         switch (type) {
             case kHello: {
                 r.get<uint32_t>();
-                r.get<uint64_t>();
                 r.take(r.get<uint8_t>());
                 break;
             }
-            case kPing:
+            case kPing: {
                 s.pongTime = r.get<uint64_t>();
+                const uint8_t flags = r.get<uint8_t>();
                 s.pongDue = r.ok;
+                // The peer heard our direct packets lately: the direct link carries this way.
+                if (r.ok && (flags & kPingHeardDirect)) s.directProvenUs = now;
                 wantFlush(s, now + opt_.coalesceUs);
                 break;
+            }
             case kPong: {
                 const uint64_t t = r.get<uint64_t>();
                 if (!r.ok || t > now) break;
@@ -511,7 +521,23 @@ void ExtNet::onFrames(Session& s, const uint8_t* p, size_t n, uint64_t now) {
                 break;
             }
             case kAck: {
-                const uint8_t lane = r.get<uint8_t>();
+                const uint8_t laneByte = r.get<uint8_t>();
+                const uint8_t lane = laneByte & static_cast<uint8_t>(~kAckBusy);
+                if (r.ok && lane <= kControlLane) {
+                    LaneTx& t = s.tx[lane];
+                    if (laneByte & kAckBusy) {
+                        t.busyUs = now;
+                        t.busyEndUs = now;
+                    } else if (t.busyUs) {
+                        // It takes again: what waits in flight goes now, not after its (backed-off) RTO, and the
+                        // stall time counts from here (the wait was backpressure).
+                        t.busyUs = 0;
+                        t.busyEndUs = now;
+                        for (OutMsg& m : t.queue)
+                            if (m.sentUs) m.sentUs = 1;
+                        wantFlush(s, now);
+                    }
+                }
                 const uint32_t cumulative = r.get<uint32_t>();
                 const uint8_t count = r.get<uint8_t>();
                 std::vector<std::pair<uint32_t, uint16_t>> ranges;
@@ -565,8 +591,15 @@ void ExtNet::onAck(Session& s, uint32_t lane, uint32_t cumulative,
     uint32_t highest = cumulative;
     for (const auto& [first, count] : ranges)
         if (count) highest = std::max<uint32_t>(highest, first + count - 1);
-    for (auto it = t.queue.begin(); it != t.queue.end();) {
-        if (!it->sentUs || !acked(it->seq)) { ++it; continue; }
+    // One pass, keeping the order of what stays (no erase from the middle of the deque per frame).
+    auto keep = t.queue.begin();
+    bool relayFreed = false;
+    for (auto it = t.queue.begin(); it != t.queue.end(); ++it) {
+        if (!it->sentUs || !acked(it->seq)) {
+            if (keep != it) *keep = std::move(*it);
+            ++keep;
+            continue;
+        }
         if (it->sends == 1) {  // Karn: only a frame sent once times the round trip
             const double sample = static_cast<double>(now - it->sentUs) / 1000.0;
             if (!s.rttKnown) {
@@ -582,8 +615,21 @@ void ExtNet::onAck(Session& s, uint32_t lane, uint32_t cumulative,
         if (it->relayed) {
             s.relayBytes -= std::min(s.relayBytes, it->frame.size());
             s.relayMessages -= std::min<size_t>(s.relayMessages, 1);
+            relayFreed = true;
         }
-        it = t.queue.erase(it);
+    }
+    t.queue.erase(keep, t.queue.end());
+    // Room again in this session's relay backlog: the senders it held back (busy) hear so at once.
+    if (relayFreed && isHostLocked()) {
+        for (auto& [id, other] : sessions_) {
+            if (&other == &s) continue;
+            for (LaneRx& rx : other.rx)
+                if (rx.busy) {
+                    rx.busy = false;
+                    rx.ackDue = true;
+                    wantFlush(other, now);
+                }
+        }
     }
     if (highest > t.highestAcked) {
         t.highestAcked = highest;
@@ -608,12 +654,23 @@ void ExtNet::onMsg(Session& s, uint32_t lane, uint32_t seq, InMsg msg, uint64_t 
     // While the application's inbox is full nothing new is taken - delivered or held out of order - and so nothing
     // new is acknowledged: the sender's backlog grows and its sends answer WOULD_BLOCK (backpressure, never a fault).
     // It comes again with the sender's retransmission.
-    const bool full = lane != kControlLane && inboxReliable_ >= opt_.inboxMessages;
+    // Held out of order: at most kMaxHeld per lane and the receive window's bytes per session.
+    const bool full = lane != kControlLane && (inboxReliable_ >= opt_.inboxMessages || rx.busy);
     if (seq > rx.expected) {
-        if (!full && seq - rx.expected <= kMaxHeld) rx.held.emplace(seq, std::move(msg));
+        if (!full && seq - rx.expected <= kMaxHeld && !rx.held.count(seq) &&
+            s.heldBytes + msg.payload.size() <= opt_.windowBytes) {
+            s.heldBytes += msg.payload.size();
+            rx.held.emplace(seq, std::move(msg));
+        }
         return;
     }
-    if (!deliverMsg(s, lane, msg, now)) return;
+    // Refused (our inbox, or the relay backlog to its target, is full): the ACK says so (busy), and the sender
+    // counts its backlog as backpressure, not as a stalled session.
+    if (!deliverMsg(s, lane, msg, now)) {
+        rx.busy = true;
+        return;
+    }
+    rx.busy = false;
     ++rx.expected;
     drainHeld(s, lane, now);
 }
@@ -622,7 +679,12 @@ void ExtNet::onMsg(Session& s, uint32_t lane, uint32_t seq, InMsg msg, uint64_t 
 void ExtNet::drainHeld(Session& s, uint32_t lane, uint64_t now) {
     LaneRx& rx = s.rx[lane];
     for (auto it = rx.held.find(rx.expected); it != rx.held.end(); it = rx.held.find(rx.expected)) {
-        if (!deliverMsg(s, lane, it->second, now)) break;
+        if (!deliverMsg(s, lane, it->second, now)) {
+            rx.busy = true;
+            return;
+        }
+        rx.busy = false;
+        s.heldBytes -= std::min(s.heldBytes, it->second.payload.size());
         rx.held.erase(it);
         ++rx.expected;
     }
@@ -636,6 +698,9 @@ bool ExtNet::deliverMsg(Session& s, uint32_t lane, InMsg& msg, uint64_t now) {
     if (isHostLocked()) {
         Peer* from = peerById(s.peer);
         if (!from) return true;
+        // Not taken while a session it goes to holds the relay limit: the sender is held back (its own backlog grows
+        // and its sends answer WOULD_BLOCK), never the slow receiver punished.
+        if (!relayRoom(s, msg)) return false;
         if (msg.slot == kHostSlot || msg.slot == kAllSlots) {
             if (inboxReliable_ >= opt_.inboxMessages) return false;
             const uint32_t flags = msg.slot == kAllSlots ? EDF6COOP_EXTENSION_MESSAGE_BROADCAST : 0u;
@@ -656,6 +721,20 @@ bool ExtNet::deliverMsg(Session& s, uint32_t lane, InMsg& msg, uint64_t now) {
     return true;
 }
 
+// Host: whether every session `msg` is relayed to has room under the relay limit for it.
+bool ExtNet::relayRoom(const Session& from, const InMsg& msg) const {
+    if (msg.slot == kHostSlot) return true;
+    auto full = [&](const Session& to) {
+        return to.relayBytes + msg.payload.size() + kMsgHeader > opt_.relayCeilingBytes ||
+               to.relayMessages + 1 > opt_.relayCeilingMessages;
+    };
+    for (const auto& [id, to] : sessions_) {
+        if (&to == &from || !to.established) continue;
+        if (msg.slot == kAllSlots ? full(to) : (to.slot == msg.slot && to.epoch == msg.epoch && full(to))) return false;
+    }
+    return true;
+}
+
 // Host: a joiner's message for another joiner (slot), or for everyone (kAllSlots), into that one's session on the
 // same lane: the order per (sender, lane) holds end to end. Only to a session that acknowledged the sender's
 // introduction for its current epoch (so it can name the sender); a stale target epoch is dropped (its sender learns
@@ -669,11 +748,6 @@ void ExtNet::relay(Session& from, uint32_t lane, InMsg& msg, uint64_t now) {
         queueMsg(to, lane, from.slot, from.epoch, msg.slot == kAllSlots ? kFlagBroadcast : 0, msg.payload.data(),
                  msg.payload.size(), true, now);
         ++stats_.relayed;
-        if (to.relayBytes > opt_.relayCeilingBytes || to.relayMessages > opt_.relayCeilingMessages) {
-            logf("EXT %s does not take what is relayed to it (%zu bytes waiting): its session starts again",
-                 to.peer.c_str(), to.relayBytes);
-            endSession(to, EDF6COOP_PEER_REASON_OVERFLOW, true);
-        }
     };
     if (msg.slot == kAllSlots) {
         for (auto& [id, to] : sessions_)
@@ -1003,6 +1077,8 @@ void ExtNet::roomStatus(EDF6CoopRoomStatus& out) {
     copyPeer(out.host, host_);
 }
 
+bool ExtNet::laneBusy(const LaneTx& t, uint64_t now) const { return t.busyUs && now - t.busyUs < kBusyGraceUs; }
+
 uint32_t ExtNet::rttMs(const Session& s) const { return s.rttKnown ? static_cast<uint32_t>(s.srttMs + 0.5) : 0; }
 
 uint32_t ExtNet::rtoMs(const Session& s, uint32_t sends) const {
@@ -1075,6 +1151,7 @@ bool ExtNet::poll(uint64_t rosterVersion, EDF6CoopExtensionMessage* messages, ui
         const uint64_t now = nowUs();
         for (auto& [id, s] : sessions_)
             for (uint32_t lane = 0; lane <= kControlLane; ++lane) {
+                s.rx[lane].busy = false;  // room again: the next ACK says so, and the sender resends at once
                 drainHeld(s, lane, now);
                 s.rx[lane].ackDue = true;
             }
@@ -1104,7 +1181,7 @@ std::vector<std::string> ExtNet::unreachable() {
     std::vector<std::string> out;
     if (!isHostLocked()) return out;
     const uint64_t now = nowUs();
-    for (const auto& [id, since] : pendingSinceUs_)
+    for (const auto& [id, since] : heardSinceUs_)
         if (now - since >= uint64_t{opt_.admitTimeoutMs} * 1000) out.push_back(id);
     return out;
 }
@@ -1125,6 +1202,8 @@ uint64_t ExtNet::generationOf(const std::string& peer) {
 void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outgoing>& out) {
     std::vector<uint8_t> cur;
     size_t frames = 0;
+    bool probe = false;  // this packet carries a HELLO or PING: also sent over an unproven direct link
+    const bool directProven = s.directProvenUs && now - s.directProvenUs <= kDirectProofUs;
     auto begin = [&] {
         cur.clear();
         cur.reserve(kMtu);
@@ -1137,7 +1216,8 @@ void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outg
         frames = 0;
     };
     auto finish = [&] {
-        if (frames) out.push_back({s.peer, cur, s.local});
+        if (frames) out.push_back({s.peer, cur, s.local, probe, directProven});
+        probe = false;
         begin();
     };
     auto add = [&](const uint8_t* f, size_t n) {
@@ -1156,11 +1236,11 @@ void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outg
         Writer w{f};
         w.u8(kHello);
         w.u32(kProtocol);
-        w.u64(worldEpoch_);
         w.u8(static_cast<uint8_t>(std::min<size_t>(room_.size(), 255)));
         w.bytes(reinterpret_cast<const uint8_t*>(room_.data()), std::min<size_t>(room_.size(), 255));
         add(f.data(), f.size());
         s.lastHelloUs = now;
+        probe = true;
         finish();
         s.flushAtUs = 0;
         return;
@@ -1172,10 +1252,15 @@ void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outg
         s.pongDue = false;
     }
     if (!s.lastPingUs || now - s.lastPingUs >= uint64_t{opt_.pingIntervalMs} * 1000) {
-        uint8_t f[9] = {kPing};
+        uint8_t f[10] = {kPing};
         memcpy(f + 1, &now, 8);
+        f[9] = s.heardDirectUs && now - s.heardDirectUs <= kDirectProofUs ? kPingHeardDirect : 0;
         add(f, sizeof(f));
         s.lastPingUs = now;
+        probe = true;
+        // A lane that refuses says so again with every PING, so its sender knows it is busy, not stalled.
+        for (LaneRx& rx : s.rx)
+            if (rx.busy) rx.ackDue = true;
     }
     for (uint32_t lane = 0; lane <= kControlLane; ++lane) {
         LaneRx& rx = s.rx[lane];
@@ -1184,7 +1269,7 @@ void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outg
         std::vector<uint8_t> f;
         Writer w{f};
         w.u8(kAck);
-        w.u8(static_cast<uint8_t>(lane));
+        w.u8(static_cast<uint8_t>(lane | (rx.busy ? kAckBusy : 0)));
         w.u32(rx.expected - 1);
         std::vector<std::pair<uint32_t, uint16_t>> ranges;
         for (const auto& [seq, m] : rx.held) {
@@ -1220,22 +1305,30 @@ void ExtNet::buildPackets(Session& s, uint64_t now, bool force, std::vector<Outg
             return;  // tests: this frame's first transmission is lost
         add(m.frame.data(), m.frame.size());
     };
-    for (uint32_t lane = 0; lane <= kControlLane; ++lane)
-        for (OutMsg& m : s.tx[lane].queue)
-            if (m.sentUs && now - m.sentUs >= uint64_t{rtoMs(s, m.sends)} * 1000) sendFrame(lane, m);
+    // Sent frames are a prefix of each lane's queue, unsent ones the rest: one pass each, no rescans. A lane whose
+    // receiver says busy sends only its oldest frame again (a probe), and nothing new.
+    std::array<size_t, kLanes + 1> unsent{};
+    for (uint32_t lane = 0; lane <= kControlLane; ++lane) {
+        auto& q = s.tx[lane].queue;
+        const bool busy = laneBusy(s.tx[lane], now);
+        size_t i = 0;
+        for (; i < q.size() && q[i].sentUs; ++i)
+            if ((!busy || i == 0) && now - q[i].sentUs >= uint64_t{rtoMs(s, q[i].sends)} * 1000) sendFrame(lane, q[i]);
+        unsent[lane] = busy ? q.size() : i;
+    }
     bool more = true;
     while (more) {
         more = false;
         for (uint32_t lane = 0; lane <= kControlLane; ++lane) {
-            for (OutMsg& m : s.tx[lane].queue) {
-                if (m.sentUs) continue;
-                if (inflightMessages >= opt_.windowMessages || inflightBytes + m.frame.size() > opt_.windowBytes) break;
-                inflightBytes += m.frame.size();
-                ++inflightMessages;
-                sendFrame(lane, m);
-                more = true;
-                break;  // one per lane per turn
-            }
+            auto& q = s.tx[lane].queue;
+            if (unsent[lane] >= q.size()) continue;
+            OutMsg& m = q[unsent[lane]];
+            if (inflightMessages >= opt_.windowMessages || inflightBytes + m.frame.size() > opt_.windowBytes) continue;
+            inflightBytes += m.frame.size();
+            ++inflightMessages;
+            sendFrame(lane, m);
+            ++unsent[lane];
+            more = true;  // one per lane per turn
         }
     }
     for (auto& [key, f] : s.stateOut) add(f.data(), f.size());
@@ -1253,11 +1346,16 @@ uint64_t ExtNet::tickLocked(uint64_t now, std::vector<Outgoing>& out) {
             endSession(s, EDF6COOP_PEER_REASON_TIMEOUT, true);
         }
         if (s.established) {
-            uint64_t oldest = 0;
-            for (const LaneTx& t : s.tx)
-                for (const OutMsg& m : t.queue)
-                    if (m.firstUs && (!oldest || m.firstUs < oldest)) oldest = m.firstUs;
-            if (oldest && now - oldest > uint64_t{opt_.stallTimeoutMs} * 1000) {
+            // A lane whose oldest frame is unacknowledged this long ends the session (STALLED), unless its receiver
+            // said lately that it refuses more (busy): backpressure from a receiver that does not read is not a fault.
+            bool stalled = false;
+            for (const LaneTx& t : s.tx) {
+                if (t.queue.empty() || !t.queue.front().firstUs) continue;
+                if (laneBusy(t, now)) continue;  // said busy lately (repeated with every PING while it lasts)
+                const uint64_t since = std::max(t.queue.front().firstUs, t.busyEndUs);
+                stalled = stalled || now - since > uint64_t{opt_.stallTimeoutMs} * 1000;
+            }
+            if (stalled) {
                 logf("EXT %s acknowledged nothing for %u ms while it was heard: its session starts again", id.c_str(),
                      opt_.stallTimeoutMs);
                 endSession(s, EDF6COOP_PEER_REASON_STALLED, true);
@@ -1269,9 +1367,14 @@ uint64_t ExtNet::tickLocked(uint64_t now, std::vector<Outgoing>& out) {
             due = due || !s.lastHelloUs || at <= now;
         } else {
             due = due || !s.lastPingUs || s.lastPingUs + uint64_t{opt_.pingIntervalMs} * 1000 <= now;
-            for (uint32_t lane = 0; lane <= kControlLane && !due; ++lane)
-                for (const OutMsg& m : s.tx[lane].queue)
-                    if (m.sentUs && m.sentUs + uint64_t{rtoMs(s, m.sends)} * 1000 <= now) { due = true; break; }
+            for (uint32_t lane = 0; lane <= kControlLane && !due; ++lane) {
+                const bool busy = laneBusy(s.tx[lane], now);
+                for (const OutMsg& m : s.tx[lane].queue) {
+                    if (!m.sentUs) break;
+                    if (m.sentUs + uint64_t{rtoMs(s, m.sends)} * 1000 <= now) { due = true; break; }
+                    if (busy) break;
+                }
+            }
         }
         if (due) buildPackets(s, now, s.flushAtUs && s.flushAtUs <= now, out);
         // When to look again.
@@ -1280,9 +1383,14 @@ uint64_t ExtNet::tickLocked(uint64_t now, std::vector<Outgoing>& out) {
             next = std::min(next, s.lastHelloUs + uint64_t{opt_.helloIntervalMs} * 1000);
         } else {
             next = std::min(next, s.lastPingUs + uint64_t{opt_.pingIntervalMs} * 1000);
-            for (const LaneTx& t : s.tx)
-                for (const OutMsg& m : t.queue)
-                    if (m.sentUs) next = std::min(next, m.sentUs + uint64_t{rtoMs(s, m.sends)} * 1000);
+            for (const LaneTx& t : s.tx) {
+                const bool busy = laneBusy(t, now);
+                for (const OutMsg& m : t.queue) {
+                    if (!m.sentUs) break;
+                    next = std::min(next, m.sentUs + uint64_t{rtoMs(s, m.sends)} * 1000);
+                    if (busy) break;
+                }
+            }
         }
     }
     return std::max(next, now + 200);
@@ -1312,10 +1420,17 @@ void ExtNet::run() {
                         continue;
                     }
                 }
-                if (direct && direct->usable(o.peer) && direct->send(o.peer, o.data.data(), o.data.size()))
+                // Direct only once the peer said it hears our direct packets (a link that carries one way only
+                // stays on EOS), or when EOS is not there. Until then a HELLO / PING also goes over the direct
+                // link as a probe, so the peer can say so.
+                const bool directUp = direct && direct->usable(o.peer);
+                const bool eosUp = eos && eos->usable(o.peer);
+                if (directUp && (o.directProven || !eosUp) && direct->send(o.peer, o.data.data(), o.data.size())) {
                     used[i] = Via::Direct;
-                else if (eos && eos->usable(o.peer) && eos->send(o.peer, o.data.data(), o.data.size()))
+                } else if (eosUp && eos->send(o.peer, o.data.data(), o.data.size())) {
                     used[i] = Via::Eos;
+                    if (directUp && o.probe && !o.directProven) direct->send(o.peer, o.data.data(), o.data.size());
+                }
             }
             lock.lock();
             for (size_t i = 0; i < out.size(); ++i) {

@@ -91,13 +91,14 @@ struct Options {
     uint32_t peerTimeoutMs = 20000;
     // A reliable message unacknowledged this long while the peer is heard ends the session (STALLED).
     uint32_t stallTimeoutMs = 20000;
-    // Host: a participant with no established session for this long is reported by unreachable() (admission).
+    // Host: a participant heard (any packet) but with no established session for this long is reported by
+    // unreachable() (admission). One that sends nothing (still loading its world) is not counted.
     uint32_t admitTimeoutMs = 30000;
     uint32_t initialRtoMs = 300, minRtoMs = 60, maxRtoMs = 2000;
     // In flight (sent, unacknowledged) per session; more waits queued (and counts as backlog).
     size_t windowBytes = 512u << 10;
     size_t windowMessages = 2048;
-    // Host: a relayed backlog to one peer above this ends that peer's session (OVERFLOW).
+    // Host: a relayed backlog to one peer at this holds back the senders (their frames are not taken: backpressure).
     size_t relayCeilingBytes = 4u << 20;
     size_t relayCeilingMessages = 4 * EDF6COOP_EXTENSION_MAX_PENDING_MESSAGES;
     size_t inboxMessages = EDF6COOP_EXTENSION_INBOX_MESSAGES;
@@ -178,6 +179,8 @@ private:
         std::deque<OutMsg> queue;  // by seq: unacknowledged, sent or not
         size_t bytes = 0;
         uint32_t highestAcked = 0;  // largest seq acknowledged (selective acks included)
+        uint64_t busyUs = 0;        // the receiver last said it refuses this lane's next frame (backpressure)
+        uint64_t busyEndUs = 0;     // last busy news (busy, or taking again): a stall counts from no earlier
     };
     struct InMsg {
         uint16_t slot = 0;
@@ -189,6 +192,7 @@ private:
         uint32_t expected = 1;
         std::map<uint32_t, InMsg> held;  // arrived above expected
         bool ackDue = false;
+        bool busy = false;  // the next frame was refused (inbox or relay backlog full): our ACKs say so
     };
     // One other member's view in the host's introductions (host side, per session).
     struct Intro {
@@ -214,6 +218,9 @@ private:
         uint64_t stateTokensUs = 0;
         uint64_t flushAtUs = 0;  // coalescing deadline (0: nothing waiting)
         Via via = Via::None;
+        uint64_t heardDirectUs = 0;   // a packet of it came over the direct link
+        uint64_t directProvenUs = 0;  // its PING said our direct packets reach it
+        size_t heldBytes = 0;         // payload bytes held out of order, all lanes (at most the window's bytes)
         // Host side.
         uint16_t slot = 0;
         uint32_t epoch = 0;  // this participant's session incarnation, as the host numbers them
@@ -244,6 +251,8 @@ private:
         std::string peer;
         std::vector<uint8_t> data;
         uint64_t local = 0;  // the session id it was built for (the carrier used is noted only for that one)
+        bool probe = false;         // carries a HELLO or PING
+        bool directProven = false;  // the peer hears our direct packets
     };
 
     bool isHostLocked() const { return !host_.empty() && host_ == local_; }
@@ -262,6 +271,8 @@ private:
     void event(uint32_t kind, uint32_t reason, const Peer& p);
     void resetAllLocked(uint32_t reason);
     void rebuildPeersLocked();
+    bool laneBusy(const LaneTx& t, uint64_t now) const;
+    bool relayRoom(const Session& from, const InMsg& msg) const;
     uint32_t rttMs(const Session& s) const;
     uint32_t rtoMs(const Session& s, uint32_t sends) const;
     size_t backlogBytes(const Session& s) const;
@@ -303,7 +314,8 @@ private:
     uint64_t rosterVersion_ = 0;
     std::map<std::string, Session> sessions_;
     std::map<std::string, Peer> peers_;      // every remote member we hold anything for (roster or introduced)
-    std::map<std::string, uint64_t> pendingSinceUs_;  // host: eligible participants without an established session
+    // Host: when a participant whose session is not established was first heard (admission counts from there).
+    std::map<std::string, uint64_t> heardSinceUs_;
     std::map<std::string, uint16_t> slots_;  // host: participant -> slot (stable for the room)
     uint16_t nextSlot_ = 1;
     std::map<std::string, uint32_t> epochs_; // host: participant -> its current session incarnation

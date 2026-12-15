@@ -380,6 +380,8 @@ target_compile_definitions(ExtNetTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(ExtNetTests PRIVATE /W4 /WX /utf-8 /EHsc)
 target_link_libraries(ExtNetTests PRIVATE DirectNetCore)
 add_test(NAME ExtNet COMMAND ExtNetTests)
+# Measures latency and lane timing on wall-clock: alone, not beside a parallel ctest load.
+set_tests_properties(ExtNet PROPERTIES RUN_SERIAL TRUE)
 add_executable(WorldAdmissionTests "${CMAKE_SOURCE_DIR}/../tests/world_admission_test.cpp")
 target_compile_definitions(WorldAdmissionTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(WorldAdmissionTests PRIVATE /W4 /WX /utf-8 /EHsc)

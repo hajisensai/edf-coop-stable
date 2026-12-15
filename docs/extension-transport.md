@@ -30,9 +30,13 @@ are independent of the direct link's game traffic.
   - **EOS** is the base path and always present. It uses the game's own P2P interface, on socket `EDF6CoopX3`,
     channel `0xAE`, unreliable and unordered (the sessions handle repair and ordering themselves). Coop sends and
     reads this socket on the EOS tick. The game's own receive never sees these packets: `hookReceivePacket` takes
-    them first. Coop accepts a connection from every room member.
-  - **Direct** is preferred whenever it is usable: an authenticated direct link to that peer that has been heard from
-    within 3 s and is not congested. One session packet travels in one `MsgType::Ext` datagram (direct-link protocol
+    everything on socket `EDF6CoopX3` first, on any channel. Coop's own receive asks for channel `0xAE` only and drops
+    what comes on it from any other socket, so nothing else may use channel `0xAE`. Coop accepts a connection from
+    every room member.
+  - **Direct** is preferred whenever it is usable and proven: an authenticated direct link to that peer that has been
+    heard from within 3 s and is not congested, **and** the peer's last PING (within 3 s) says our direct packets reach
+    it. Until then, and on a link that carries one way only, packets go over EOS, and every HELLO / PING also goes over
+    the direct link as a probe. Without an EOS carrier a usable direct link is used unproven. One session packet travels in one `MsgType::Ext` datagram (direct-link protocol
     9). It is unnumbered on the link, and only flows host↔client, never between joiners.
 - No configuration is needed. With `Mode=off` and no reachable UDP, everything runs over EOS.
 
@@ -40,14 +44,17 @@ are independent of the direct link's game traffic.
 
 - Each side draws its session id from the steady clock in µs, so the ids only ever grow. A packet header is 20 bytes:
   `0xE6`, version 3, flags, the source session id and the destination session id.
-- A peer's new session id is adopted only from a HELLO for the same room and world epoch.
+- A peer's new session id is adopted only from a HELLO for the same room and protocol. HELLO carries no world: All
+  Forces numbers its worlds per process, so two machines' world epochs differ and are never compared. A machine that
+  enters another world starts all its sessions again, which its peers see as `RESTARTED` for that one peer.
 - A session becomes established when a packet arrives that is addressed to our current id.
 - If a peer starts a new session while ours is established, our session ends (`RESTARTED`) and is rebuilt.
 - Liveness and timers run on Coop's own worker thread, never on the game thread:
   - 1 s pings.
   - A session ends after 20 s of silence (`TIMEOUT`).
-  - A session ends if a reliable message stays unacknowledged for 20 s while the peer is still heard
-    (`STALLED`).
+  - A session ends if a reliable message on a lane stays unacknowledged for 20 s while the peer is still heard
+    (`STALLED`). A lane whose receiver says it refuses more (busy, below) is not stalled: the receiver repeats that
+    with every PING, and the 20 s count from its last busy news.
   - A game thread that stalls for 10 s stops only that machine's EOS carrier, and every session survives it.
 
 ## Peers, generations, events
@@ -66,8 +73,8 @@ are independent of the direct link's game traffic.
   the host relays always reaches a joiner that can name its sender.
 - When a session ends, the host tells everyone who had been introduced to that peer.
 - Every change produces an event: `READY`, or `DOWN` with a reason (`LEFT`, `TIMEOUT`, `RESTARTED`, `STALLED`,
-  `OVERFLOW`, `HOST_LOST`, `ROOM`). The ABI reports any loss of events.
-- `rosterVersion` changes only when the room, the host, the world epoch or the participant list changes. It
+  `HOST_LOST`, `ROOM`; `OVERFLOW` is reserved and no longer produced). The ABI reports any loss of events.
+- `rosterVersion` changes only when the room, the host, this machine's world epoch or the participant list changes. It
   identifies the peer index space that `peer()` and `poll()` use.
 
 ## Messages
@@ -97,10 +104,14 @@ are independent of the direct link's game traffic.
 
 - `send` takes the caller's limits on that peer's unacknowledged backlog: bytes ≤ 1 MiB and messages ≤ 8192, where 0
   means the maximum. Over the limit it returns `WOULD_BLOCK`. The message was not taken, and nothing else changes.
-- The receiver's inbox holds at most 8192 reliable messages. When it is full, frames are not acknowledged, so the
-  sender's backlog grows and that sender sees `WOULD_BLOCK`. This never causes a fault.
-- If a joiner does not take the traffic the host relays to it, beyond 4 MiB or 32768 messages, only that joiner's
-  session ends (`OVERFLOW`).
+- The receiver's inbox holds at most 8192 reliable messages. When it is full, the next frame of a lane is refused:
+  it is not acknowledged, and the lane's ACKs carry a busy bit (repeated with every PING). The sender's backlog grows
+  and its sends answer `WOULD_BLOCK`; it retransmits only the lane's oldest frame as a probe, and sends everything
+  again at once when the receiver takes again. This never ends a session.
+- Frames held out of order are capped at 4096 per lane and 512 KiB (the receive window) per session.
+- The host relays a joiner's message only while every session it goes to has less than 4 MiB / 32768 relayed
+  messages waiting. Otherwise the message is refused like a full inbox (busy): the **sender** is held back, the slow
+  receiver keeps its session.
 - A packet that the EOS queue cannot take is lost and repaired like any other loss. The queue holds 2048 packets or
   2 MiB and is drained every EOS tick.
 
@@ -111,7 +122,11 @@ a member when:
 
 - the member published another extension profile (an older or newer ABI, or `disabled`): removed at once;
 - the member published no profile within 30 s of being seen in the lobby, meaning it has no Coop of this version;
-- the member is an eligible world participant but has no established session over either carrier within 30 s.
+- the member is an eligible world participant, was heard (any session packet over either carrier), and has no
+  established session 30 s after it was first heard. A member that sends nothing - still loading its world - is not
+  counted; a session that ended (`TIMEOUT`) counts again only from its next packet.
+
+A removal that did not take (EOS refused the kick, or the member is still listed) is asked for again every 5 s.
 
 The host also publishes `EDF6DN_EXT_REQUIRED`, which names what the room needs. The netcode protocol is 5 and the
 direct-link protocol is 9, so older builds are refused by the existing gates as well.

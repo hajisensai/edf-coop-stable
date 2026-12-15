@@ -11,7 +11,9 @@
 - 房主自己装了全军出击时，Coop 会把以下成员踢出房间：
   - 发布了别的 profile 的（`af-support/2`、`disabled` 等）；
   - 30 s 内没有发布 profile 的；
-  - 30 s 内两条路径都没建起会话的世界参与者。
+  - 已经收到过它的会话包（任一路径），但从第一次收到起 30 s 内仍没建起会话的世界参与者。还在加载世界、一个包都没发的成员不计时；
+    会话超时（`TIMEOUT`）后从它的下一个包重新计时。
+  - 踢人没生效（EOS 拒绝或成员仍在房间）时每 5 s 再踢一次。
 - v3 没有兼容分支：`EDF6CoopGetExtensionApi(2, ...)` 返回 0，v2 的导出已删除，包括
   `EDF6CoopGetExtensionCapacity`、`EDF6CoopTrySendExtension`、`EDF6CoopPollExtensionBatch`。
 - 全军出击这边同样不要写 v2 回退。
@@ -19,7 +21,9 @@
 ## 零配置
 
 - 扩展消息默认走游戏自己的 EOS P2P，不再依赖 `[DirectNet] Mode=host`、端口转发、UPnP 或 IPv6。
-- 直连链路建起来后，Coop 会自动改走直连，断了自动回到 EOS。换路不换 generation，上层感知不到。
+- 直连链路建起来、且对端确认收得到我方直连包后，Coop 会自动改走直连；断了或只通单向时自动回到 EOS。换路不换 generation，上层感知不到。
+- `worldEpoch` 只在本机有意义（全军出击按进程计数），Coop 不在机器之间比较它：两台机器打过的任务数不同也能正常建会话。
+  本机换世界时，本机的所有会话重建，对端看到的是这一个 peer 的 `RESTARTED`。
 - 全军出击不需要也不应该提示玩家「去开 Mode=host」。
 
 ## 取得 API
@@ -123,7 +127,7 @@ uint32_t flush(void);
 
 - 事件是按 peer 的，有两种：
   - `READY`：带新 generation；
-  - `DOWN`：带结束的 generation 和原因。原因有 `LEFT`、`TIMEOUT`、`RESTARTED`、`STALLED`、`OVERFLOW`、`HOST_LOST`、`ROOM`。
+  - `DOWN`：带结束的 generation 和原因。原因有 `LEFT`、`TIMEOUT`、`RESTARTED`、`STALLED`、`HOST_LOST`、`ROOM`（`OVERFLOW` 保留，不再产生）。
 - 返回 1 表示正常。返回 2 表示上次读取之后有事件丢失（队列超过 4096 条），只会返回一次。遇到 2 时，用 `room` 和 `peer`
   重新对一遍全部状态。
 
@@ -137,7 +141,11 @@ uint32_t flush(void);
 - 会话的活性、重传和租约都在 Coop 自己的工作线程上运行：
   - 游戏线程卡住 10 s 不会掉会话，因为超时是 20 s。
   - 一个 peer 断开，只会让这个 peer 收到 `DOWN`，其他 peer 的 generation 不变，在途消息不受影响。
-- 房主到某个客人的中转积压超过 4 MiB 或 32768 条时，只重置这一个客人（`OVERFLOW`）。
+- 背压不是故障：
+  - 接收方 inbox 满（不 poll）时，发送方只会看到 `WOULD_BLOCK`，会话不会因此 `STALLED`；接收方一读，积压立刻补发。
+  - 房主到某个客人的中转积压达到 4 MiB 或 32768 条时，房主拒收发往它的新消息，压住的是**发送方**（它的 `send`
+    返回 `WOULD_BLOCK`），不惩罚慢的接收方，谁的会话都不重置。
+- 乱序暂存每条 lane 最多 4096 条、每个会话最多 512 KiB。
 
 ## 迁移步骤（support_net.cpp）
 

@@ -248,7 +248,7 @@ The auto-updater of every installed copy downloads `EDF6Coop.dll` / `.dll.sig` f
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The bundled EDFModLoader is MIT; its license is included in the package as `EDFModLoader_LICENSE.txt`. The room part (`multislot/`, by momotori01) is public domain ([Unlicense](multislot/LICENSE)).
+GPL-3.0-or-later, see [LICENSE](LICENSE) (releases before 2026-12-16 were MIT). The bundled EDFModLoader is MIT; its license is included in the package as `EDFModLoader_LICENSE.txt`. The room part (`multislot/`, by momotori01) is public domain ([Unlicense](multislot/LICENSE)).
 
 ## Acknowledgements
 

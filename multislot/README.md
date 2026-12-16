@@ -26,4 +26,4 @@ Rooms of 24 and 32 players have no in-game voice chat: Epic allows a voice chat 
 
 ## License
 
-EDF6MultiSlot: public domain ([Unlicense](LICENSE)). The rest of EDF6Coop is MIT ([../LICENSE](../LICENSE)). The bundled EDFModLoader (`third_party/EDFModLoader`, and the loader in the package) is MIT, Copyright BlueAmulet: [third_party/EDFModLoader/LICENSE.txt](third_party/EDFModLoader/LICENSE.txt).
+EDF6MultiSlot: public domain ([Unlicense](LICENSE)). The rest of EDF6Coop is GPL-3.0-or-later ([../LICENSE](../LICENSE)). The bundled EDFModLoader (`third_party/EDFModLoader`, and the loader in the package) is MIT, Copyright BlueAmulet: [third_party/EDFModLoader/LICENSE.txt](third_party/EDFModLoader/LICENSE.txt).

@@ -112,7 +112,7 @@ Mods\Plugins\EDF6Coop.log：すべてを1つのログに書きます（直接接
 両方 0：プラグインは自分から外れます。
 
 ■ 同梱物
-・EDF6Coop：Mods\Plugins\EDF6Coop.dll（MIT、LICENSE.txt。部屋の部分はパブリックドメイン）。書き出すメニューの
+・EDF6Coop：Mods\Plugins\EDF6Coop.dll（GPL-3.0-or-later、LICENSE.txt、ソース https://github.com/hajisensai/edf-coop-stable。部屋の部分はパブリックドメイン）。書き出すメニューの
   枠のデータは、ゲームの UI/LYT_MAINFRAME.SGO に表示欄を1つ足したもの、HUD テクスチャはゲームの
   HUD/ONLINEHUDTEXTURE.RAB にランプと吹き出しを足したもので、どちらも DLL の中に入っています。5～8人目の色は
   FevGrave さんが作った8人用 HUD テクスチャに合わせました。変更する HUD のコードも FevGrave さんが見つけたものです。

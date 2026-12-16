@@ -25,4 +25,4 @@ EDF6MultiSlot 1.5.x 及以前的改动见 [release-notes/](release-notes/)；2.0
 
 ## 许可
 
-EDF6MultiSlot：公有领域（[Unlicense](LICENSE)）。EDF6Coop 其余部分为 MIT（[../LICENSE](../LICENSE)）。附带的 EDFModLoader（`third_party/EDFModLoader` 以及安装包里的加载器）为 MIT，版权归 BlueAmulet：[third_party/EDFModLoader/LICENSE.txt](third_party/EDFModLoader/LICENSE.txt)。
+EDF6MultiSlot：公有领域（[Unlicense](LICENSE)）。EDF6Coop 其余部分为 GPL-3.0-or-later（[../LICENSE](../LICENSE)）。附带的 EDFModLoader（`third_party/EDFModLoader` 以及安装包里的加载器）为 MIT，版权归 BlueAmulet：[third_party/EDFModLoader/LICENSE.txt](third_party/EDFModLoader/LICENSE.txt)。

@@ -103,7 +103,7 @@ Mods\Plugins\EDF6Coop.log：所有内容一份日志（直连相关的行以 [DN
 两个都是 0：插件自己卸载。
 
 [附带内容]
-- EDF6Coop：Mods\Plugins\EDF6Coop.dll（MIT，LICENSE.txt；房间部分为公有领域）。它写出的菜单布局是游戏
+- EDF6Coop：Mods\Plugins\EDF6Coop.dll（GPL-3.0-or-later，LICENSE.txt，源码 https://github.com/hajisensai/edf-coop-stable；房间部分为公有领域）。它写出的菜单布局是游戏
   自己的 UI/LYT_MAINFRAME.SGO 加一个显示栏；HUD 贴图是游戏的 HUD/ONLINEHUDTEXTURE.RAB 加上更多的灯和
   聊天气泡，数据都在 DLL 里。5-8 号的颜色沿用 FevGrave 做的 8 人 HUD 贴图，要改的 HUD 代码也是 FevGrave 找到的。
 - EDFModLoader（BlueAmulet 作，MIT，EDFModLoader_LICENSE.txt）：winmm.dll，含 LOADER_FIX_JA.md 里的修复。

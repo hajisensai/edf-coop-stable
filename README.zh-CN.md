@@ -251,7 +251,7 @@ powershell -ExecutionPolicy Bypass -File package.ps1        # -> release\EDF6Coo
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。附带的 EDFModLoader 为 MIT，许可证随包在 `EDFModLoader_LICENSE.txt`。房间部分（`multislot/`，momotori01 作）为公有领域（[Unlicense](multislot/LICENSE)）。
+GPL-3.0-or-later，见 [LICENSE](LICENSE)（2026-12-16 之前发布的版本为 MIT）。附带的 EDFModLoader 为 MIT，许可证随包在 `EDFModLoader_LICENSE.txt`。房间部分（`multislot/`，momotori01 作）为公有领域（[Unlicense](multislot/LICENSE)）。
 
 ## 致谢
 

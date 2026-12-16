@@ -125,7 +125,7 @@ killed. Please attach it to bug reports.
 Both 0: the plugin unloads itself.
 
 [Included]
-- EDF6Coop: Mods\Plugins\EDF6Coop.dll (MIT, LICENSE.txt; the room part is public domain). The menu layout it writes is the game's own
+- EDF6Coop: Mods\Plugins\EDF6Coop.dll (GPL-3.0-or-later, LICENSE.txt; source https://github.com/hajisensai/edf-coop-stable; the room part is public domain). The menu layout it writes is the game's own
   UI/LYT_MAINFRAME.SGO with one more label, and the HUD textures are the game's HUD/ONLINEHUDTEXTURE.RAB
   with more lamps and chat balloons, both built into the DLL. The colours of players 5-8 follow the
   8-player HUD textures FevGrave made, who also found the HUD code to change.

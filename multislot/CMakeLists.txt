@@ -370,6 +370,8 @@ foreach(scenario room link hitauth mission2 mission4 mission8 mission8late missi
 endforeach()
 
 # The direct-link part's own tests (they need no game) and its join probe.
+add_executable(StunTests "${CMAKE_SOURCE_DIR}/../tests/stun_test.cpp")
+add_test(NAME StunBinding COMMAND StunTests)
 add_executable(DirectNetTests "${CMAKE_SOURCE_DIR}/../tests/test_main.cpp")
 target_compile_definitions(DirectNetTests PRIVATE ${DIRECTNET_DEFINES})
 target_compile_options(DirectNetTests PRIVATE /W4 /WX /utf-8 /EHsc)

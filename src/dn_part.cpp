@@ -30,8 +30,10 @@ void logInterface(const dn::PhysicalInterface& pi) {
 // router's public IPv4 once UPnP has mapped the port.
 class Advertised {
 public:
-    void set(std::string ipv6, std::string ipv4) {
+    void set(std::string ipv6, std::string ipv4, bool provisional=false) {
         std::lock_guard<std::mutex> lock(mu_);
+        if (provisional && mapped_) return;
+        if (!provisional && !ipv4.empty()) mapped_=true;
         if (!ipv6.empty()) ipv6_ = std::move(ipv6);
         if (!ipv4.empty()) ipv4_ = std::move(ipv4);
         std::string all = ipv4_ + (!ipv4_.empty() && !ipv6_.empty() ? " " : "") + ipv6_;
@@ -41,6 +43,7 @@ public:
 private:
     std::mutex mu_;
     std::string ipv6_, ipv4_;
+    bool mapped_=false;
 };
 Advertised* g_advertised = new Advertised();  // never destroyed, like g_net
 
@@ -68,6 +71,12 @@ bool startDirect(dn::Config& c, const std::wstring& upnpRecord) {
         dn::logf("DIRECT hosting without Key= : players still prove who they are through the room, but direct-link "
                  "packets carry no tag, so someone on the network path could alter them. Set the same Key= for "
                  "everyone in the room to prevent that.");
+    if (c.direct.mode == dn::Mode::Host && c.cloudflareStun && c.publicAddress.empty() &&
+        c.direct.testBindLoopback == dn::DirectOptions::Loopback::Off) {
+        c.direct.discovered = [](std::string ip, unsigned port) {
+            if (dn::isPublicIpv4(ip)) g_advertised->set({}, ip + ":" + std::to_string(port), true);
+        };
+    }
     g_net = new dn::DirectNet();
     if (!g_net->start(c.direct)) {
         dn::logf("DIRECT failed to start (is UDP port %u already in use?); direct link disabled",
@@ -97,7 +106,7 @@ bool startDirect(dn::Config& c, const std::wstring& upnpRecord) {
         });
         return true;
     }
-    if (v6.empty())
+    if (v6.empty() && !c.cloudflareStun)
         dn::logf("DIRECT WARNING: no public IPv6 and UPnP is off; set PublicAddress= to your public IP:port");
     return false;
 }

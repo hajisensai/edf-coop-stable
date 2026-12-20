@@ -15,6 +15,7 @@ struct Config {
     // Not hosting: connect directly to a room host that advertises its address in the lobby.
     bool autoJoin = true;
     bool upnp = true;
+    bool cloudflareStun = false;
     bool bindPhysicalInterface = true;
     uint16_t eosFixedPort = 0;  // 0 = leave EOS on random ports
     int eosRelay = -1;          // -1 = leave default, 0 = no relays, 1 = allow, 2 = force

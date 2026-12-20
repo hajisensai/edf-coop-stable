@@ -1,4 +1,5 @@
 #include "direct_net.h"
+#include "stun.h"
 
 #include <mstcpip.h>
 #include <windows.h>
@@ -60,13 +61,12 @@ constexpr uint64_t kActivePerLinkMs = 2;
 constexpr uint64_t kIdlePerLinkMs = 10;
 constexpr uint64_t kIdlePingMaxMs = 10000;
 // Introductions (PeerQuery): asked again every kIntroQueryMs while no link comes up; after kIntroFailures in a row
-// the pair stays on the relay for kIntroBackoffMs. A dial that got no welcome in kDialTimeoutMs is given up, a
-// direct link that carried no game data for kPeerIdleMs is closed (the relay is always there).
+// the pair stays on the relay for kIntroBackoffMs. A dial that got no welcome in kDialTimeoutMs is given up.
+// Keep established links until liveness fails or membership changes.
 constexpr uint64_t kIntroQueryMs = 3000;
 constexpr uint32_t kIntroFailures = 3;
 constexpr uint64_t kIntroBackoffMs = 60000;
 constexpr uint64_t kDialTimeoutMs = 10000;
-constexpr uint64_t kPeerIdleMs = 60000;
 constexpr uint64_t kIntroducedMs = 1000;  // host: one introduction of a pair per second at most
 static_assert(kMaxPayload + 3 * kMaxString + 64 < kMaxDatagram, "a full Data datagram must fit the receive buffer");
 
@@ -753,6 +753,7 @@ void DirectNet::setActive(bool active) {
         logf("DIRECT links open again (in a room)");
         return;
     }
+    discoveryGeneration_=0;
     sendBye();
     size_t closed = clients_.size() + (hostLink_ ? 1 : 0) + peerLinks_.size() + dials_.size();
     clients_.clear();
@@ -1734,13 +1735,12 @@ void DirectNet::tick(uint64_t now) {
     }
 
     if (hostLink_ && closing(*hostLink_, "host link")) dropHostLink("reconnecting to the host");
-    // Links to other joiners (mesh): dials retried and given up, links measured, idle or dead ones closed.
+    // Links to other joiners (mesh): dials retried and given up, links measured, dead ones closed.
     for (auto it = dials_.begin(); it != dials_.end();) {
         Dial& d = it->second;
         if (d.link) {
             const char* why = closing(*d.link, ("direct link to joiner " + shortId(it->first)).c_str()) ? "it failed"
-                              : now - std::max(d.link->lastDataMs, d.startMs) > kPeerIdleMs ? "it carried nothing for a minute"
-                                                                                               : nullptr;
+                              : nullptr;
             if (why) {
                 logf("DIRECT closing the direct link to joiner %s (%s); the host relays", shortId(it->first).c_str(), why);
                 Message bye;
@@ -1765,7 +1765,7 @@ void DirectNet::tick(uint64_t now) {
         Link& l = it->second;
         const bool dead = l.up ? closing(l, ("direct link from joiner " + shortId(it->first)).c_str())
                                : now - l.lastRecvMs > kDialTimeoutMs;
-        if (dead || (l.up && l.lastDataMs && now - l.lastDataMs > kPeerIdleMs)) {
+        if (dead) {
             it = peerLinks_.erase(it);
             continue;
         }
@@ -2028,8 +2028,35 @@ void DirectNet::sendHello(uint64_t now) {
 }
 
 void DirectNet::run() {
+    stun::Binding binding;
+    sockaddr_storage server{};
+    int serverLen=0;
+    uint64_t until=0;
+    uint64_t generation=0;
+    auto discover=[&] {
+        until=0;
+        if (opt_.discovered && opt_.mode==Mode::Host && randomBytes(binding.request+8,12)) {
+            addrinfo hints{}, *result=nullptr;
+            hints.ai_family=AF_INET;
+            hints.ai_socktype=SOCK_DGRAM;
+            if (!getaddrinfo("stun.cloudflare.com","3478",&hints,&result)) {
+                serverLen=sizeof(sockaddr_in);
+                memcpy(&server,result->ai_addr,sizeof(sockaddr_in));
+                freeaddrinfo(result);
+                if (family_==AF_INET6) toDualStack(server,serverLen);
+                if (sendto(sock_,reinterpret_cast<const char*>(binding.request),20,0,
+                           reinterpret_cast<const sockaddr*>(&server),serverLen)==20) until=nowMs()+3500;
+            }
+        }
+    };
     std::vector<uint8_t> buf(kMaxDatagram);
     while (running_) {
+        const auto requested=discoveryGeneration_.load();
+        if (requested!=generation) {
+            generation=requested;
+            if (generation) discover();
+            else until=0;
+        }
         if (opt_.mode == Mode::Join) {
             // DNS may block, so resolve outside the lock; retry while the link is down (DDNS may move).
             bool needResolve;
@@ -2055,6 +2082,17 @@ void DirectNet::run() {
             int n = recvfrom(sock_, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
                              reinterpret_cast<sockaddr*>(&from), &fromLen);
             if (n <= 0) break;
+            if (until && sameAddr(server,serverLen,from,fromLen)) {
+                uint8_t ip[4]{};
+                unsigned port=0;
+                char text[INET_ADDRSTRLEN]{};
+                if (generation==discoveryGeneration_.load() && nowMs()<=until && binding.mapped(buf.data(),static_cast<size_t>(n),ip,port) &&
+                    inet_ntop(AF_INET,ip,text,sizeof(text))) {
+                    until=0;
+                    opt_.discovered(text,port);
+                }
+                continue;
+            }
             wireIn_ += static_cast<uint64_t>(n);
             processDatagram(buf.data(), static_cast<size_t>(n), from, fromLen, nowMs());
         }

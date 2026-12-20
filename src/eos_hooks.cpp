@@ -1190,7 +1190,10 @@ void lobbyEnteredWrapper(const EOS_Lobby_LobbyIdCallbackInfo* i) {
                 g.lastRoom = {};
             }
         }
-        if (std::shared_ptr<DirectNet> base = g.baseNet.load()) base->setActive(true);
+        if (std::shared_ptr<DirectNet> base = g.baseNet.load()) {
+            base->setActive(true);
+            if (call->owner) base->beginDiscovery();
+        }
     }
     EOS_Lobby_LobbyIdCallbackInfo copy = *i;
     copy.ClientData = call->clientData;

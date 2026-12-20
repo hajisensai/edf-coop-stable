@@ -58,6 +58,10 @@ const IniEntry kIniEntries[] = {
      {"可选暗号，只用英文字母和数字。不会自动发给别人：房主设了，每个加入者都要填一样的，否则自动直连失败",
       "任意の合言葉（英数字のみ）。自動では伝わりません：ホストが設定したら参加者全員が同じものを記入しないと自動直接接続は失敗します",
       "Optional shared key, letters and digits only. It is not sent to anyone: if the host sets one, every player who joins must enter the same key or auto-connect fails"}},
+    {"CloudflareSTUN=0",
+     {"房主建连时向 Cloudflare 查询一次 UDP 公网地址，候选地址对房间成员可见",
+      "ホストの UDP 公開アドレスを Cloudflare に一度問い合わせ、参加者に公開",
+      "Host: query Cloudflare once for a public UDP candidate shared with room members"}},
     {"UPnP=1",
      {"host 时自动让路由器做端口映射（UPnP）",
       "host のときルーターに自動でポートを開けてもらう（UPnP）",
@@ -412,6 +416,7 @@ Config loadConfig(const std::wstring& iniPath) {
     c.direct.stallTimeoutMs = c.direct.linkTimeoutMs;  // one setting for both ways a link can die
     c.publicAddress = toUtf8(readString(ini, s, L"PublicAddress", L""));
     c.autoJoin = readBool(ini, s, L"AutoJoin", true, w);
+    c.cloudflareStun = readBool(ini, s, L"CloudflareSTUN", false, w);
     c.upnp = readBool(ini, s, L"UPnP", true, w);
     c.bindPhysicalInterface = readBool(ini, s, L"BindPhysicalInterface", true, w);
     // Tests only (DirectOptions::testBindLoopback): 1 or 4 binds the direct link to 127.0.0.1, 6 to ::1.

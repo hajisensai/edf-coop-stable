@@ -49,6 +49,7 @@ namespace dn {
 enum class Mode { Off, Host, Join };
 
 struct DirectOptions {
+    std::function<void(std::string,unsigned)> discovered;
     Mode mode = Mode::Off;
     uint16_t listenPort = 27015;  // host: UDP port to listen on; join: local port (0 = any)
     std::string hostAddress;      // join: "1.2.3.4:27015", "[2408::1]:27015" or "name.ddns.net:27015"
@@ -246,6 +247,8 @@ public:
     // BYE, a host welcomes nobody and a joiner dials nobody, so a player back at the title screen whose
     // plugin still runs cannot look like someone still playing. Active by default.
     void setActive(bool active);
+    // EOS has entered a new lobby as owner. Never run discovery on mission changes.
+    void beginDiscovery() { if (opt_.discovered) ++discoveryGeneration_; }
 
     std::vector<std::string> directMembers();
     // host: who our game has in the room (us included), sent to every joiner with the roster.
@@ -430,6 +433,7 @@ private:
     std::map<std::string, Seen> seen_;  // newest session accepted per member: older hellos are replays
     uint64_t lastRosterMs_ = 0;
     std::vector<std::string> lastRoster_;  // what the clients were last told
+    std::atomic<uint64_t> discoveryGeneration_{0};
     bool active_ = true;
     uint64_t rosterBurstUntilMs_ = 0;
     std::vector<std::string> roomMembers_;  // see setRoomMembers

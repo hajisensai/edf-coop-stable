@@ -31,6 +31,7 @@ if (-not $CI -and -not (Test-Path -LiteralPath (Join-Path $multislot 'assets\ONL
 $configure = "cmake -S `"$multislot`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo"
 # Always explicit: CMake keeps a cached ON, and a later build without -CI would stay a placeholder build.
 $configure += if ($CI) { ' -DMULTISLOT_CI=ON' } else { ' -DMULTISLOT_CI=OFF' }
+$configure += if ($AllowGameTestsSkip) { ' -DMULTISLOT_ALLOW_NO_GAME_TESTS=ON' } else { ' -DMULTISLOT_ALLOW_NO_GAME_TESTS=OFF' }
 if ($env:LOADER_PYTHON) { $configure += " `"-DPython3_EXECUTABLE=$env:LOADER_PYTHON`"" }
 $steps = @(
     "call `"$(Join-Path $multislot 'tools\msvc-x64-env.cmd')`" >nul",
@@ -55,7 +56,7 @@ if ($Test) {
         if ($CI) {
             Write-Warning $message
         } elseif ($AllowGameTestsSkip) {
-            $unexpected = @($skipped | Where-Object { $_ -notmatch '^(PatchTablesMatchEDF|PluginLoad_|GameNet_)' })
+            $unexpected = @($skipped | Where-Object { $_ -notmatch '^(PatchTablesMatchEDF|HitAuthorityGameCode|NetWorldSitesMatchEDF|PluginLoad_|GameNet_)' })
             if ($unexpected.Count -gt 0) {
                 throw "unexpected skipped test(s): $($unexpected -join ', ')"
             }

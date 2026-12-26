@@ -133,12 +133,17 @@ jobs:
           }
           $version = $tag.Substring(1)
 
-          $sha = git rev-parse --verify --quiet "$tag^{commit}"
-          if ($LASTEXITCODE -ne 0 -or -not $sha) {
-            if ($env:EVENT_NAME -eq 'workflow_dispatch') {
-              $sha = git rev-parse HEAD
-            } else {
-              throw "tag $tag could not be resolved"
+          $sha = ''
+          if ($dryRun -and -not $env:INPUT_TAG) {
+            $sha = git rev-parse HEAD
+          } else {
+            $sha = git rev-parse --verify --quiet "$tag^{commit}"
+            if ($LASTEXITCODE -ne 0 -or -not $sha) {
+              if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+                $sha = git rev-parse HEAD
+              } else {
+                throw "tag $tag could not be resolved"
+              }
             }
           }
           git fetch --no-tags origin main

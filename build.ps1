@@ -1,12 +1,15 @@
 # Builds EDF6Coop.dll (the direct link and the room part in one plugin) with CMake + Ninja + MSVC x64.
-#   build.ps1 [-Test] [-CI]
+#   build.ps1 [-Test] [-CI] [-AllowGameTestsSkip]
 # Lands in multislot\dist\ with the race-fixed EDFModLoader winmm.dll next to it. One build for every room
 # size: the host picks the size in the game (F2, patches.h / hostmode.h).
 # Set EDF6_GAME_DIR to the game folder (holds EDF.dll and Root.cpk; only read) for the menu and HUD assets and the
 # tests against the game's code. -CI builds without the game's assets (placeholders; cannot be packaged).
+# -AllowGameTestsSkip builds with real assets (-DMULTISLOT_CI=OFF) and lets only EDF.dll-dependent tests skip
+# (used by automated GitHub Actions releases, where LYT_MAINFRAME.SGO / ONLINEHUDTEXTURE.RAB are restored but EDF.dll is absent).
 param(
     [switch]$Test,
-    [switch]$CI
+    [switch]$CI,
+    [switch]$AllowGameTestsSkip
 )
 $ErrorActionPreference = 'Stop'
 $multislot = Join-Path $PSScriptRoot 'multislot'
@@ -42,12 +45,23 @@ if ($Test) {
 }
 cmd /c ($steps -join ' && ')
 if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-# ctest counts a skipped test (exit code 77: no EDF.dll) as passed. Only -CI may skip; a full run must have run them all.
+# ctest counts a skipped test (exit code 77: no EDF.dll) as passed. Only -CI (or -AllowGameTestsSkip for the
+# known EDF.dll-only tests during automated CI releases) may skip; a full local run must have run them all.
 if ($Test) {
     [xml]$report = Get-Content -LiteralPath $junit -Raw
     $skipped = @($report.SelectNodes('//testcase[skipped]') | ForEach-Object { $_.name })
     if ($skipped.Count -gt 0) {
         $message = "$($skipped.Count) test(s) skipped: $($skipped -join ', ')"
-        if ($CI) { Write-Warning $message } else { throw "$message. A build without -CI must run every test (EDF6_GAME_DIR)." }
+        if ($CI) {
+            Write-Warning $message
+        } elseif ($AllowGameTestsSkip) {
+            $unexpected = @($skipped | Where-Object { $_ -notmatch '^(PatchTablesMatchEDF|PluginLoad_|GameNet_)' })
+            if ($unexpected.Count -gt 0) {
+                throw "unexpected skipped test(s): $($unexpected -join ', ')"
+            }
+            Write-Warning "$message (allowed by -AllowGameTestsSkip: no EDF.dll on runner)"
+        } else {
+            throw "$message. A build without -CI must run every test (EDF6_GAME_DIR)."
+        }
     }
 }

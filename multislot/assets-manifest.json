@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "url": "https://edf6.fushi.moe/api/ci/coop-assets/818ac50afc72d475b7b9c79ca841a248bd49aa3f41993f9e0ff505d5c251a7a5.zip",
+  "sha256": "818ac50afc72d475b7b9c79ca841a248bd49aa3f41993f9e0ff505d5c251a7a5",
+  "size_bytes": 212680,
+  "files": [
+    {
+      "name": "LYT_MAINFRAME.SGO",
+      "size_bytes": 7098,
+      "sha256": "54943cc8d3cffccc7b055bf5841c719a3d6e718f6729a2704e4ccf4bce327bca"
+    },
+    {
+      "name": "ONLINEHUDTEXTURE.RAB",
+      "size_bytes": 205334,
+      "sha256": "6a989eefbb67b8df0252790500115c78cf36958c2df6c96def6a3b60175409a1"
+    }
+  ]
+}

@@ -1,67 +1,240 @@
 name: Release
 
-# Signs and publishes a draft Release made by release.ps1 (run it with the game installed: release packages
-# need the game's menu asset, which cannot be on a build server).
-#   1. release.ps1 -Upload       builds, tests and packages, creates the DRAFT Release vX.Y.Z
-#   2. gh workflow run release.yml -f tag=vX.Y.Z
-# This workflow checks the draft (EDF6Coop.dll is the file the zip carries, the zip matches its .sha256, no CI
-# placeholder build), signs the DLL's update manifest and publishes the Release as latest. The tagged commit must be on main; the release text is
-# release-notes/X.Y.Z.md. The signing key is only in the sign job, which has a read-only token.
+# Automated EDF6Coop Release pipeline:
+#   1. Push to `main`: when multislot/CMakeLists.txt declares version X.Y.Z, release-notes/X.Y.Z.md exists,
+#      dist/README_EDF6Coop*.txt match X.Y.Z, and tag vX.Y.Z does not exist yet, this workflow automatically
+#      restores the pinned game-derived menu/HUD assets (via EDF6COOP_ASSETS_TOKEN), builds the real non-CI
+#      EDF6Coop.dll, runs tests, packages EDF6Coop-X.Y.Z.zip, signs EDF6Coop.dll in the isolated `sign` job,
+#      tags vX.Y.Z on that commit, and publishes the Release as latest.
+#   2. Push a tag `vX.Y.Z` (on main): automatically builds (or uses an existing draft from release.ps1 -Upload),
+#      signs, and publishes vX.Y.Z as latest.
+#   3. workflow_dispatch: manual release (or `dry_run: true` to verify the entire build + package + sign chain
+#      without publishing).
+#
+# Security boundaries:
+#   - `EDF6COOP_ASSETS_TOKEN` is only available to `prepare` (never on pull_request) and grants read-only access
+#     to the pinned coop asset zip.
+#   - `EDF6DN_UPDATE_SIGNING_KEY` is only available to `sign`, which runs with `permissions: contents: read`.
 on:
+  push:
+    branches: ['main']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag of the draft Release (vX.Y.Z)'
-        required: true
+        description: 'Tag to release (vX.Y.Z; optional, defaults to CMakeLists.txt version on main)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build, verify and sign without creating or publishing a GitHub Release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  TAG: ${{ inputs.tag }}
   DLLS: 'EDF6Coop.dll'
 
 jobs:
-  fetch:
+  plan:
+    runs-on: windows-latest
+    # Checking whether a draft Release exists requires write access.
+    permissions:
+      contents: write
+    outputs:
+      should_run: ${{ steps.decide.outputs.should_run }}
+      mode: ${{ steps.decide.outputs.mode }}
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
+      ref: ${{ steps.decide.outputs.ref }}
+      dry_run: ${{ steps.decide.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide release action
+        id: decide
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $dryRun = ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_DRY_RUN -eq 'true')
+          $cmake = Get-Content multislot/CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\(EDF6Coop VERSION (\d+\.\d+\.\d+)[\s)]') {
+            throw 'project(EDF6Coop VERSION x.y.z) not found in multislot/CMakeLists.txt'
+          }
+          $cmakeVer = $Matches[1]
+
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'branch') {
+            $tag = "v$cmakeVer"
+            $version = $cmakeVer
+            $notes = "release-notes/$version.md"
+            if (-not (Test-Path $notes)) {
+              Write-Host "Skip auto-release on main: $notes does not exist yet."
+              "should_run=false" >> $env:GITHUB_OUTPUT
+              return
+            }
+            foreach ($readme in 'dist/README_EDF6Coop.txt', 'dist/README_EDF6Coop_zh.txt', 'dist/README_EDF6Coop_ja.txt') {
+              $first = Get-Content $readme -TotalCount 1 -Encoding UTF8
+              if ($first -notmatch "EDF6Coop $([regex]::Escape($version))\b") {
+                Write-Host "Skip auto-release on main: $readme first line does not match EDF6Coop $version."
+                "should_run=false" >> $env:GITHUB_OUTPUT
+                return
+              }
+            }
+            $existingTag = git rev-parse --verify --quiet "refs/tags/$tag"
+            if ($LASTEXITCODE -eq 0 -and $existingTag) {
+              Write-Host "Skip auto-release on main: tag $tag already exists ($existingTag)."
+              "should_run=false" >> $env:GITHUB_OUTPUT
+              return
+            }
+            $relJson = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft 2>$null
+            if ($LASTEXITCODE -eq 0 -and $relJson) {
+              $rel = $relJson | ConvertFrom-Json
+              if (-not $rel.isDraft) {
+                Write-Host "Skip auto-release on main: Release $tag is already published."
+                "should_run=false" >> $env:GITHUB_OUTPUT
+                return
+              }
+            }
+            $sha = git rev-parse HEAD
+            Write-Host "Auto-releasing $tag from main ($sha)."
+            "should_run=true" >> $env:GITHUB_OUTPUT
+            "mode=build" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            "version=$version" >> $env:GITHUB_OUTPUT
+            "ref=$sha" >> $env:GITHUB_OUTPUT
+            "dry_run=false" >> $env:GITHUB_OUTPUT
+            return
+          }
+
+          $tag = if ($env:EVENT_NAME -eq 'push' -and $env:REF_TYPE -eq 'tag') {
+            $env:REF_NAME
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            "v$cmakeVer"
+          }
+          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "tag $tag is not vX.Y.Z"
+          }
+          $version = $tag.Substring(1)
+
+          $sha = git rev-parse --verify --quiet "$tag^{commit}"
+          if ($LASTEXITCODE -ne 0 -or -not $sha) {
+            if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+              $sha = git rev-parse HEAD
+            } else {
+              throw "tag $tag could not be resolved"
+            }
+          }
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor $sha origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$sha is not an ancestor of origin/main; release from main only" }
+
+          # Check target commit's version and release notes.
+          $targetCmake = (git show "${sha}:multislot/CMakeLists.txt") -join "`n"
+          if ($targetCmake -notmatch "project\(EDF6Coop VERSION $([regex]::Escape($version))[\s)]") {
+            throw "multislot/CMakeLists.txt at $sha does not declare EDF6Coop $version"
+          }
+          git cat-file -e "${sha}:release-notes/$version.md" 2>$null
+          if ($LASTEXITCODE -ne 0) { throw "missing release-notes/$version.md at $sha" }
+
+          $mode = 'build'
+          if (-not $dryRun) {
+            $relJson = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft 2>$null
+            if ($LASTEXITCODE -eq 0 -and $relJson) {
+              $rel = $relJson | ConvertFrom-Json
+              if ($rel.isDraft) {
+                $mode = 'draft'
+              } else {
+                throw "Release $tag is already published; publish a new version instead"
+              }
+            }
+          }
+
+          Write-Host "Release plan: tag=$tag version=$version ref=$sha mode=$mode dry_run=$dryRun"
+          "should_run=true" >> $env:GITHUB_OUTPUT
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "ref=$sha" >> $env:GITHUB_OUTPUT
+          "dry_run=$($dryRun.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+  prepare:
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
     runs-on: windows-latest
     # Draft Releases are visible only with write access.
     permissions:
       contents: write
-    outputs:
-      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Tag, main and version agree
-        id: check
-        shell: pwsh
-        run: |
-          if ($env:TAG -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw "tag $env:TAG is not vX.Y.Z" }
-          $version = $env:TAG.Substring(1)
-          $sha = git rev-parse "$env:TAG^{commit}"
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor $sha origin/main
-          if ($LASTEXITCODE -ne 0) { throw "$sha is not an ancestor of origin/main; release from main only" }
-          if (-not (Test-Path "release-notes/$version.md")) { throw "missing release-notes/$version.md" }
-          if ((Get-Content multislot/CMakeLists.txt -Raw) -notmatch "project\(EDF6Coop VERSION $([regex]::Escape($version))[\s)]") {
-            throw "multislot/CMakeLists.txt does not declare EDF6Coop $version"
-          }
-          "version=$version" >> $env:GITHUB_OUTPUT
-
-      - name: Download the draft
+      - name: Download existing draft (legacy release.ps1 -Upload path)
+        if: needs.plan.outputs.mode == 'draft'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          $draft = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft
-          if ($LASTEXITCODE -ne 0) { throw "no Release $env:TAG; create it with release.ps1 -Upload" }
-          if ($draft -ne 'true') { throw "Release $env:TAG is already published; publish a new version instead" }
           gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir draft
           if ($LASTEXITCODE -ne 0) { throw 'gh release download failed' }
+
+      - name: Fetch EDFModLoader (pinned by hash)
+        if: needs.plan.outputs.mode == 'build'
+        shell: pwsh
+        run: ./multislot/tools/fetch_modloader.ps1
+
+      - name: Install loader-fix tools (pinned by hash)
+        if: needs.plan.outputs.mode == 'build'
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r .github/loader-fix-requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'pip install failed' }
+          "LOADER_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> $env:GITHUB_ENV
+
+      - name: Restore pinned game-derived assets
+        if: needs.plan.outputs.mode == 'build'
+        shell: pwsh
+        env:
+          EDF6COOP_ASSETS_TOKEN: ${{ secrets.EDF6COOP_ASSETS_TOKEN }}
+        run: |
+          python -B multislot/tools/fetch_ci_assets.py
+          if ($LASTEXITCODE -ne 0) { throw 'fetch_ci_assets.py failed' }
+
+      - name: Build real release DLL and run non-game tests
+        if: needs.plan.outputs.mode == 'build'
+        shell: pwsh
+        run: ./build.ps1 -Test -AllowGameTestsSkip
+
+      - name: Package release archive
+        if: needs.plan.outputs.mode == 'build'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          ./package.ps1
+          New-Item -ItemType Directory -Force draft | Out-Null
+          Copy-Item multislot/dist/EDF6Coop.dll draft/EDF6Coop.dll
+          Copy-Item "release/EDF6Coop-$env:VERSION.zip", "release/EDF6Coop-$env:VERSION.zip.sha256" draft/
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -70,14 +243,14 @@ jobs:
           if-no-files-found: error
 
   sign:
-    needs: fetch
+    needs: [plan, prepare]
     runs-on: windows-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -88,12 +261,12 @@ jobs:
       - name: Check the packages
         shell: pwsh
         env:
-          VERSION: ${{ needs.fetch.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = "draft/EDF6Coop-$env:VERSION.zip"
           foreach ($f in @($zip, "$zip.sha256") + ($env:DLLS -split ' ' | ForEach-Object { "draft/$_" })) {
-            if (-not (Test-Path $f)) { throw "the draft has no $(Split-Path -Leaf $f)" }
+            if (-not (Test-Path $f)) { throw "the staged release has no $(Split-Path -Leaf $f)" }
           }
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash
           if ((Get-Content "$zip.sha256" -Raw).Split(' ')[0] -ne $zipHash) { throw "$zip does not match its .sha256" }
@@ -105,7 +278,6 @@ jobs:
             try { $inZip = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '') }
             finally { $stream.Dispose() }
           } finally { $archive.Dispose() }
-          # Every asset name is the same DLL: the one in the zip.
           foreach ($name in $env:DLLS -split ' ') {
             if ((Get-FileHash "draft/$name" -Algorithm SHA256).Hash -ne $inZip) { throw "$name is not the EDF6Coop.dll in $zip" }
           }
@@ -119,7 +291,7 @@ jobs:
       - name: Sign the update manifests
         shell: pwsh
         env:
-          VERSION: ${{ needs.fetch.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
           EDF6DN_UPDATE_SIGNING_KEY: ${{ secrets.EDF6DN_UPDATE_SIGNING_KEY }}
         run: |
           New-Item -ItemType Directory -Force signed | Out-Null
@@ -139,11 +311,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [fetch, sign]
+    needs: [plan, prepare, sign]
+    if: needs.plan.outputs.dry_run != 'true'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: draft
@@ -158,18 +336,35 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.fetch.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          REF: ${{ needs.plan.outputs.ref }}
         run: |
-          $upload = @()
+          $signedFiles = @()
           foreach ($name in $env:DLLS -split ' ') {
-            # Each signature covers the hash of exactly the DLL in the draft.
+            # Each signature covers the hash of exactly the DLL in the staged release.
             $hash = (Get-FileHash "draft/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
             $sig = (Get-Content "signed/$name.sig" -Raw).Split("`n")
             if ($sig[0] -ne "EDF6Coop $env:VERSION" -or $sig[1] -ne $hash) { throw "$name.sig does not belong to this DLL and version" }
-            $upload += "signed/$name.sig", "signed/$name.sha256"
+            $signedFiles += "signed/$name.sig", "signed/$name.sha256"
           }
-          gh release upload $env:TAG @upload --repo $env:GITHUB_REPOSITORY --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
-          # Only now, with every asset name signed, may installed copies see it.
-          gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
-          if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          if ($env:MODE -eq 'draft') {
+            gh release upload $env:TAG @signedFiles --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+            gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            return
+          }
+          $existingTag = git rev-parse --verify --quiet "refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0 -or -not $existingTag) {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a $env:TAG $env:REF -m "EDF6Coop $env:VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "git tag $env:TAG failed" }
+            git push origin "refs/tags/$env:TAG"
+            if ($LASTEXITCODE -ne 0) { throw "git push tag $env:TAG failed" }
+          }
+          $allFiles = @("draft/EDF6Coop-$env:VERSION.zip", "draft/EDF6Coop-$env:VERSION.zip.sha256", "draft/EDF6Coop.dll") + $signedFiles
+          gh release create $env:TAG @allFiles --repo $env:GITHUB_REPOSITORY --verify-tag --title "EDF6Coop $env:VERSION" --notes-file "release-notes/$env:VERSION.md" --latest
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }

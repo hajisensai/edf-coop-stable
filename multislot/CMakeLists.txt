@@ -186,14 +186,15 @@ set(EDF_DLL "${EDF6_GAME_DIR}/EDF.dll")
 # The tests against the game's code are registered either way. Without EDF.dll they report themselves skipped
 # (exit code 77), so ctest names them in its summary instead of a configure warning nobody reads in CI.
 set(GAME_TEST_SKIPPED 77)
-if(NOT EXISTS "${EDF_DLL}" AND NOT MULTISLOT_CI)
-    # Only CI has no game. A full build (the one a release is tested and packaged from) skipping these would still
+option(MULTISLOT_ALLOW_NO_GAME_TESTS "Allow configuring without EDF.dll while still requiring real release assets" OFF)
+if(NOT EXISTS "${EDF_DLL}" AND NOT MULTISLOT_CI AND NOT MULTISLOT_ALLOW_NO_GAME_TESTS)
+    # Only CI / automated cloud release has no EDF.dll. A full local release build skipping these would still
     # read "100% tests passed".
     message(FATAL_ERROR "No EDF.dll in EDF6_GAME_DIR (${EDF6_GAME_DIR}): set EDF6_GAME_DIR (or -DEDF6_GAME_DIR=...) to "
                         "the game folder, or build with -CI (MULTISLOT_CI=ON) to run without the game's tests")
 elseif(NOT EXISTS "${EDF_DLL}")
     message(WARNING "No EDF.dll in EDF6_GAME_DIR (${EDF6_GAME_DIR}): the tests against the game's code "
-                    "(PatchTablesMatchEDF, PluginLoad_*, GameNet_*) will be reported as skipped")
+                    "(PatchTablesMatchEDF, HitAuthorityGameCode, NetWorldSitesMatchEDF, PluginLoad_*, GameNet_*) will be reported as skipped")
 endif()
 
 add_executable(MultiSlotTests tests/tests.cpp src/hud.cpp src/patches.cpp src/rooms.cpp src/mission.cpp src/midhook.cpp src/code.cpp src/log.cpp src/smoothing.cpp

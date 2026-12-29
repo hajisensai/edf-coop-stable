@@ -56,7 +56,7 @@ if ($Test) {
         if ($CI) {
             Write-Warning $message
         } elseif ($AllowGameTestsSkip) {
-            $unexpected = @($skipped | Where-Object { $_ -notmatch '^(PatchTablesMatchEDF|HitAuthorityGameCode|NetWorldSitesMatchEDF|PluginLoad_|GameNet_)' })
+            $unexpected = @($skipped | Where-Object { $_ -notmatch '^(PatchTablesMatchEDF|HitAuthorityGameCode|NetWorldSitesMatchEDF|NetSyncSitesMatchEDF|PluginLoad_|GameNet_)' })
             if ($unexpected.Count -gt 0) {
                 throw "unexpected skipped test(s): $($unexpected -join ', ')"
             }

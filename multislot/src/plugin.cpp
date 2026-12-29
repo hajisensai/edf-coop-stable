@@ -40,6 +40,7 @@
 #include "netcompress.h"
 #include "netfeature.h"
 #include "netplayer_game.h"
+#include "netsync.h"
 #include "nettraffic.h"
 #include "packetfit.h"
 #include "patches.h"
@@ -245,6 +246,10 @@ bool Apply(unsigned char* base, bool mission, bool hudColours, bool spawns, int 
     if (!mission) hooks.push_back({guard[1], &MissionWeaponsHandler});
     // Netcode W4 (networld.h): its sites are checked on their own, so a mismatch turns only it off.
     for (const auto& site : VerifiedWorldHooks(base)) hooks.push_back({site, WorldHookHandler(site.rva)});
+    // Fundamental state-sync & controller-buffer fixes (netsync.h): each group verified independently.
+    const auto syncPatches = VerifiedNetSyncPatches(base);
+    patches.insert(patches.end(), syncPatches.begin(), syncPatches.end());
+    for (const auto& site : VerifiedNetSyncHooks(base)) hooks.push_back({site, NetSyncHookHandler(site.rva)});
     if (mission) {
         const auto missionPatches = MissionPatches();
         patches.insert(patches.end(), missionPatches.begin(), missionPatches.end());
@@ -301,6 +306,7 @@ bool Apply(unsigned char* base, bool mission, bool hudColours, bool spawns, int 
     // Netcode rewrite W1: the controller's plaintext datagrams, for their class and the per-type traffic log.
     for (const auto& call : NetTrafficCalls()) redirects.push_back({call, NetTrafficCallHandler(call.rva)});
     for (const auto& call : NetCompressCalls()) redirects.push_back({call, NetCompressCallHandler(call.rva)});
+    for (const auto& call : VerifiedNetSyncCalls(base)) redirects.push_back({call, NetSyncCallHandler(call.rva)});
     std::vector<SlotWrite> slots{{RoomViewSlot(), reinterpret_cast<void*>(&RoomOnUpdateHook), &ChainRoomOnUpdate},
                                  {MainFrameSlot(), reinterpret_cast<void*>(&MainFrameOnUpdateHook), &ChainMainFrameOnUpdate}};
     if (mission)
@@ -686,6 +692,7 @@ bool LoadRooms(const wchar_t* iniPath) {
     InitPacketFit(base);
     InitNetTraffic(base);
     InitNetFeature(iniPath);
+    InitNetSync(base, ReadStateSyncSettings(iniPath));
     InitNetCompress(base, NetFeatureEnabledLocally(NetFeature::Compression));
     if (const UINT budget = GetPrivateProfileIntW(L"Test", L"SplitSyncBudget", 0, iniPath); budget && mission) {
         SetSyncBudget(budget);
@@ -712,6 +719,13 @@ bool LoadRooms(const wchar_t* iniPath) {
     // Hit authority (hitauthgame.h, docs/net-re/damage.md): hooks and a thunk page of its own, so a site that is
     // not the expected code leaves only it off and the game decides hits as it always did.
     InstallHitAuthority(base);
+    {
+        const auto& sync = ActiveStateSyncSettings();
+        Log("NETSYNC: controller buffers 0x484->0x578 with pre-copy guards (<=%zu/%zu B); state sync threshold %d B "
+            "(floor %d B, receive apply never skipped), up to %d packet(s)/tick; preserve superseded recv records=%d",
+            kMaxReliablePayload, kMaxUnreliablePayload, sync.targetThresholdBytes > 0 ? sync.targetThresholdBytes : 450,
+            sync.minBudgetBytes, sync.maxPacketsPerTick, sync.preserveRecvRecords ? 1 : 0);
+    }
     Log("Joining: normal rooms and MultiSlot rooms of every size from this 1024-slot EDF6Coop on are joinable, and the room "
         "list shows both whatever the setting");
     Log("Rooms: %d user slots, packet sessions and voice chat HUD records (P2P links to every member of a %d-player "

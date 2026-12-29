@@ -30,6 +30,7 @@
 #include "../src/userslots.h"
 #include "../src/vectoralloc.h"
 #include "../src/joinlog.h"
+#include "../src/netsync.h"
 #include "../src/peertimeout.h"
 
 using namespace multislot;
@@ -877,6 +878,8 @@ int main(int argc, char** argv) {
     const auto recoveryCalls = RecoveryCalls();
     allCalls.insert(allCalls.end(), recoveryCalls.begin(), recoveryCalls.end());
     allCalls.insert(allCalls.end(), peerTimeoutCalls.begin(), peerTimeoutCalls.end());
+    const auto netSyncCalls = NetSyncCalls();
+    allCalls.insert(allCalls.end(), netSyncCalls.begin(), netSyncCalls.end());
     auto allHooks = missionHooks;
     allHooks.insert(allHooks.end(), packetFitHooks.begin(), packetFitHooks.end());
     allHooks.insert(allHooks.end(), spawnHooks.begin(), spawnHooks.end());
@@ -886,6 +889,8 @@ int main(int argc, char** argv) {
     const auto ghostHooks = GhostHooks();
     allHooks.insert(allHooks.end(), ghostHooks.begin(), ghostHooks.end());
     allHooks.insert(allHooks.end(), peerTimeoutHooks.begin(), peerTimeoutHooks.end());
+    const auto netSyncHooks = NetSyncHooks();
+    allHooks.insert(allHooks.end(), netSyncHooks.begin(), netSyncHooks.end());
     // Member slots (userslots.h): Users::Add takes the first empty slot - the loop from 12B802E (`mov [rbp], r14d`,
     // index 0) over the slots (r9, 16 bytes each, r8 of them) stops at the first null, keeping the index in ecx and
     // [rbp] - and the User's constructor (12B7610) gets &[rbp]; Users::Remove empties slots[User+0x40] and moves nothing.
@@ -1008,6 +1013,8 @@ int main(int argc, char** argv) {
     all.insert(all.end(), panelPatches.begin(), panelPatches.end());
     all.insert(all.end(), missionPatches.begin(), missionPatches.end());
     all.insert(all.end(), hudPatches.begin(), hudPatches.end());
+    const auto netSyncPatches = NetSyncPatches();
+    all.insert(all.end(), netSyncPatches.begin(), netSyncPatches.end());
     allHooks.insert(allHooks.end(), hostHooks.begin(), hostHooks.end());
     // The colour hooks and the wrap are never installed together, but both have to keep clear of everything else.
     allHooks.insert(allHooks.end(), hudHooks.begin(), hudHooks.end());

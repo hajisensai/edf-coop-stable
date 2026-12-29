@@ -150,7 +150,12 @@ bool Sending(void* soldier) {
 template <int F>
 std::uint16_t MaskHook(void* soldier) {
     std::uint16_t mask = GameFn<MaskFn>(kOriginal[F][kMask])(soldier);
-    if (Sending(soldier)) mask = static_cast<std::uint16_t>(mask | kPlayerBlockBit);
+    if (Sending(soldier)) {
+        // Carry W2 block plus vanilla position (0x0001) and, while on foot and alive (0x0010 set by 0x59FB10),
+        // facing (0x0002) on every W2 sync frame so facing updates match the 30 Hz cadence instead of 10 Hz.
+        mask = static_cast<std::uint16_t>(mask | kPlayerBlockBit | 0x0001u);
+        if ((mask & 0x0010u) != 0) mask = static_cast<std::uint16_t>(mask | 0x0002u);
+    }
     return mask;
 }
 
